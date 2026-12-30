@@ -151,6 +151,17 @@ Describe 'Journal discovery' {
         (Get-LatestRunJournal -JournalDirectory $dir).FullName | Should -Be $b
         @(Get-RunJournalFiles -JournalDirectory $dir).Count | Should -Be 2
     }
+    It 'orders by run date even after an older journal was rewritten by a restore' {
+        $dir = Join-Path $script:TempDir "order_$(Get-Random)"
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        foreach ($n in 'rollback_20260102_100000_1.json', 'rollback_20260102_100000.json', 'rollback_20260102_100000_10.json', 'rollback_20260101_100000.json') {
+            '{}' | Set-Content (Join-Path $dir $n)
+        }
+        (Get-Item (Join-Path $dir 'rollback_20260101_100000.json')).LastWriteTime = (Get-Date).AddDays(1)
+        @(Get-RunJournalFiles -JournalDirectory $dir).Name | Should -Be @(
+            'rollback_20260102_100000_10.json', 'rollback_20260102_100000_1.json',
+            'rollback_20260102_100000.json', 'rollback_20260101_100000.json')
+    }
     It 'returns nothing for a missing directory' {
         @(Get-RunJournalFiles -JournalDirectory (Join-Path $script:TempDir 'absent')).Count | Should -Be 0
     }

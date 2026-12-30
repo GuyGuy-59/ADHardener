@@ -7,6 +7,11 @@
     "DisabledOU": "Disabled",
     "GPOBackupPath": "GPO",
     "TargetDomain": "serval.int",
+    "BreakGlassAccounts": [],
+    "RiskAudit": {
+        "InactiveDays": 90,
+        "KrbtgtMaxAgeDays": 180
+    },
     "Functions": {
         "InitializeADStructure": true,
         "ImportSecurityHardeningGPOs": true,
@@ -24,7 +29,6 @@
         "LockPreWindows2000Group": false,
         "GetPrivilegedGroupAudit": false,
         "SetTier0AccountSensitive": false,
-        "CompareStateBackup": false,
-        "RestoreStateBackup": false
+        "AddTier0ToProtectedUsers": false
     }
 } 

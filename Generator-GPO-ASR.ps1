@@ -106,23 +106,31 @@ if (-not $gpo) {
     Write-Host "`n-> GPO already exists, updating settings..." -ForegroundColor Yellow
 }
 
+$domainParam = @{}
+if ($Domain) { $domainParam.Domain = $Domain }
+$success = 0
+$failed  = 0
+
 # Enable the ASR feature itself
 if ($PSCmdlet.ShouldProcess($GpoName, "Enable ASR feature")) {
-    Set-GPRegistryValue -Name $GpoName -Key $asrRegPath `
-        -ValueName "ExploitGuard_ASR_Rules" -Type DWord -Value 1 | Out-Null
-    Write-Host "  [OK] ASR feature enabled" -ForegroundColor Green
+    try {
+        Set-GPRegistryValue -Name $GpoName -Key $asrRegPath @domainParam `
+            -ValueName "ExploitGuard_ASR_Rules" -Type DWord -Value 1 -ErrorAction Stop | Out-Null
+        Write-Host "  [OK] ASR feature enabled" -ForegroundColor Green
+    } catch {
+        Write-Warning "  [X] Failed to enable the ASR feature: $($_.Exception.Message)"
+        $failed++
+    }
 }
 
 # Apply each ASR rule
 Write-Host "`n-> Applying ASR rules..." -ForegroundColor Yellow
-$success = 0
-$failed  = 0
 foreach ($rule in $asrRules.GetEnumerator()) {
     $guid = $rule.Key
     $desc = $rule.Value
     try {
         if ($PSCmdlet.ShouldProcess("$GpoName : $guid", "Set ASR rule '$desc' to $Mode")) {
-            Set-GPRegistryValue -Name $GpoName -Key $asrRulesPath `
+            Set-GPRegistryValue -Name $GpoName -Key $asrRulesPath @domainParam `
                 -ValueName $guid -Type DWord -Value $modeValue -ErrorAction Stop | Out-Null
             Write-Host "  [OK] $desc" -ForegroundColor Green
             $success++
@@ -140,3 +148,4 @@ Write-Host "`n[!] Reminder:" -ForegroundColor Yellow
 Write-Host "    - Link this GPO to the appropriate OU(s) (Tier0/1/2)." -ForegroundColor Yellow
 Write-Host "    - Start in Audit mode, monitor Defender events (1121/1122/5007)," -ForegroundColor Yellow
 Write-Host "      then re-run with -Mode Block once exclusions are tuned." -ForegroundColor Yellow
+if ($failed -gt 0) { exit 2 }

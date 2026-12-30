@@ -31,7 +31,10 @@ function New-OU {
         Write-Log "`n-> Creating OU: $OUName" -Level INFO
         Write-Log "  Parent DN: $ParentDN" -Level DEBUG
 
-        $existing = Get-ADOrganizationalUnit -Filter "Name -eq '$OUName'" -SearchBase $ParentDN -ErrorAction SilentlyContinue
+        # A missing parent (-WhatIf on a fresh domain) raises a terminating error: the OU does not exist
+        $existing = $null
+        try { $existing = Get-ADOrganizationalUnit -Filter "Name -eq '$OUName'" -SearchBase $ParentDN -SearchScope OneLevel -ErrorAction Stop }
+        catch { if (-not $WhatIfPreference) { throw } }
         if ($existing) {
             Write-Log "  [OK] OU already exists" -Level INFO
             return $OUPath
@@ -63,7 +66,9 @@ function New-Group {
         Write-Log "`n-> Creating Group: $GroupName" -Level INFO
         Write-Log "  Parent OU: $ParentOU" -Level DEBUG
 
-        $existing = Get-ADGroup -Filter "Name -eq '$GroupName'" -SearchBase $ParentOU -ErrorAction SilentlyContinue
+        $existing = $null
+        try { $existing = Get-ADGroup -Filter "Name -eq '$GroupName'" -SearchBase $ParentOU -ErrorAction Stop }
+        catch { if (-not $WhatIfPreference) { throw } }
         if ($existing) {
             Write-Log "  [OK] Group already exists" -Level INFO
             return

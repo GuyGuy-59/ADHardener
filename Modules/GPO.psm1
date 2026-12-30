@@ -11,7 +11,8 @@
 
     Functions exported:
       - Import-SecurityHardeningGPOs : import GPO backups from a local directory into the domain
-      - Set-GPOsToTiers              : link GPOs to tier OUs as configured in GPO_config.json
+      - Set-GPOsToTiers              : link GPOs to tier OUs and to the Domain Controllers OU
+      - Get-GpoLinkPlan              : list of the links expected from GPO_config.json
       - Resolve-TierSubOUMapping     : (internal) resolve tier config to a list of {OU, GPOs} pairs
 #>
 
@@ -90,7 +91,8 @@ function Import-SecurityHardeningGPOs {
     try {
         Write-Log "`n=== Importing Security Hardening GPOs ===" -Level INFO -Color Cyan
         $script:gpoConfig = Get-Content -Path $gpoConfigPath -Raw | ConvertFrom-Json
-        $gposToImport = Get-GPOsToImport -FunctionalLevels $FunctionalLevels -GPOConfig $script:gpoConfig
+        $gposToImport = @(Get-GPOsToImport -FunctionalLevels $FunctionalLevels -GPOConfig $script:gpoConfig)
+        $optional     = @($script:gpoConfig.OptionalGpos)
         $absoluteBackupPath = (Resolve-Path $BackupPath).Path
         Write-Log "Source path: $absoluteBackupPath" -Level INFO
 
@@ -100,8 +102,8 @@ function Import-SecurityHardeningGPOs {
         Write-Log "  Total GPOs to import: $($gposToImport.Count)" -Level DEBUG
 
         if ($allBackups.Count -eq 0) {
-            Write-Error "[X] No GPO backup folders found in: $absoluteBackupPath"
-            Write-Error "[X] Please ensure the GPO backup files are present in the specified directory"
+            Write-Log "[X] No GPO backup folders found in: $absoluteBackupPath" -Level ERROR
+            Write-Log "[X] Please ensure the GPO backup files are present in the specified directory" -Level ERROR
             return
         }
 
@@ -112,6 +114,16 @@ function Import-SecurityHardeningGPOs {
                       ForEach-Object { $_.Group | Sort-Object BackupTime -Descending | Select-Object -First 1 } |
                       Sort-Object Name)
         Write-Log "  Selected $($selected.Count) backup(s) (others are not in the list for this functional level)" -Level DEBUG
+
+        $selectedNames = @($selected | ForEach-Object { $_.Name })
+        foreach ($name in $gposToImport) {
+            if ($name -in $selectedNames) { continue }
+            if ($name -in $optional) {
+                Write-Log "  [!] Optional GPO without backup, not imported: $name" -Level WARN
+            } else {
+                Write-Log "  [X] No backup for the configured GPO: $name" -Level ERROR
+            }
+        }
 
         foreach ($backup in $selected) {
             $gpoName = $backup.Name
@@ -132,21 +144,72 @@ function Import-SecurityHardeningGPOs {
                         $entryData.BackupPath = $preImportDir
                     }
                     Add-JournalEntry -Type GpoImport -Description "GPO $gpoName$(if ($existingGpo) { ' (overwritten)' } else { ' (created)' })" -Data $entryData
-                    Import-GPO -BackupId $backup.BackupId -TargetName $gpoName -Path $absoluteBackupPath -Domain $TargetDomain -CreateIfNeeded -ErrorAction Stop
+                    Import-GPO -BackupId $backup.BackupId -TargetName $gpoName -Path $absoluteBackupPath -Domain $TargetDomain -CreateIfNeeded -ErrorAction Stop | Out-Null
                     Write-Log "  [OK] GPO imported successfully" -Level SUCCESS
                 }
             } catch {
-                Write-Error "  [X] Failed to import GPO ${gpoName}: $_"
-                Write-Error "  [X] Verify: backup complete (and registered in manifest.xml), sufficient permissions, domain accessible, path correct: $absoluteBackupPath"
+                Write-Log "  [X] Failed to import GPO ${gpoName}: $($_.Exception.Message)" -Level ERROR
+                Write-Log "      Verify: backup complete (and registered in manifest.xml), sufficient permissions, domain accessible, path: $absoluteBackupPath" -Level WARN
                 continue
             }
         }
 
-        Write-Log "`n[OK] GPO import process completed" -Level SUCCESS
+        Write-Log "`nGPO import process finished" -Level INFO
     } catch {
-        Write-Error "[X] GPO import process failed: $_"
-        Write-Error "[X] Verify: backup path exists, sufficient permissions, domain accessible, path: $absoluteBackupPath"
+        Write-Log "[X] GPO import process failed (check path, permissions, domain access): $($_.Exception.Message)" -Level ERROR
         throw
+    }
+}
+
+function Get-GpoLevelKey {
+    <# 'Level2025', 'Level2016' or $null for a given forest level. #>
+    param([hashtable]$FunctionalLevels)
+    if (-not $FunctionalLevels -or -not $FunctionalLevels.ForestLevel) { return $null }
+    if ($FunctionalLevels.ForestLevel -ge 2025) { return 'Level2025' }
+    if ($FunctionalLevels.ForestLevel -lt 2017) { return 'Level2016' }
+    return $null
+}
+
+function Get-MappedGpoNames {
+    <# GPOs of one mapping entry: "gpos" plus "gposLevel2016" / "gposLevel2025" when the forest level matches. #>
+    param($Entry, [hashtable]$FunctionalLevels)
+    $names = @($Entry.gpos)
+    $key = Get-GpoLevelKey -FunctionalLevels $FunctionalLevels
+    if ($key) { $names += @($Entry."gpos$key") }
+    return @($names | Where-Object { $_ })
+}
+
+function Get-GpoLinkPlan {
+    <#
+    .SYNOPSIS List every OU that must receive GPO links, with the GPOs in precedence order.
+    .OUTPUTS  Objects: Name, OU, GPOs, Disabled (names linked disabled), EnforceOrder
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)] $GpoConfig,
+        [Parameter(Mandatory)] [string[]]$TierNames,
+        [Parameter(Mandatory)] [string]$RootDN,
+        [Parameter()] [string]$DomainControllersDN,
+        [Parameter()] [hashtable]$FunctionalLevels
+    )
+
+    foreach ($tierName in $TierNames) {
+        $mapping = $GpoConfig.TierMappings.$tierName
+        if (-not $mapping) { continue }
+        foreach ($t in @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName $tierName -RootDN $RootDN -FunctionalLevels $FunctionalLevels)) {
+            [PSCustomObject]@{ Name = $tierName; OU = $t.OU; GPOs = @($t.GPOs); Disabled = @(); EnforceOrder = $false }
+        }
+    }
+
+    if ($GpoConfig.DomainControllers -and $DomainControllersDN) {
+        $gpos = @(Get-MappedGpoNames -Entry $GpoConfig.DomainControllers -FunctionalLevels $FunctionalLevels)
+        if ($gpos.Count -gt 0) {
+            # Precedence matters here: the Default Domain Controllers Policy already sets some of the same values
+            [PSCustomObject]@{
+                Name = 'DomainControllers'; OU = $DomainControllersDN; GPOs = $gpos
+                Disabled = @($GpoConfig.DomainControllers.disabledGpos | Where-Object { $_ }); EnforceOrder = $true
+            }
+        }
     }
 }
 
@@ -164,7 +227,8 @@ function Resolve-TierSubOUMapping {
     param(
         [Parameter(Mandatory)] $TierMapping,
         [Parameter(Mandatory)] [string]$TierName,
-        [Parameter(Mandatory)] [string]$RootDN
+        [Parameter(Mandatory)] [string]$RootDN,
+        [Parameter()] [hashtable]$FunctionalLevels
     )
 
     $result   = [System.Collections.Generic.List[object]]::new()
@@ -174,11 +238,12 @@ function Resolve-TierSubOUMapping {
         foreach ($prop in $TierMapping.subOUs.PSObject.Properties) {
             $ouName = $prop.Name
             $entry  = $prop.Value
-            if (-not $entry.gpos -or $entry.gpos.Count -eq 0) { continue }
+            $gpos   = @(Get-MappedGpoNames -Entry $entry -FunctionalLevels $FunctionalLevels)
+            if ($gpos.Count -eq 0) { continue }
             $targetOU = if ($ouName -eq '_root') { $tierRoot } else { "OU=$ouName,$tierRoot" }
             $result.Add([PSCustomObject]@{
                 OU       = $targetOU
-                GPOs     = @($entry.gpos)
+                GPOs     = $gpos
                 IsRoot   = ($ouName -eq '_root')
                 SubOUKey = $ouName
             })
@@ -197,12 +262,13 @@ function Resolve-TierSubOUMapping {
 
 function Set-GPOsToTiers {
     <#
-    .SYNOPSIS Link GPOs to tier OUs and sub-OUs based on configuration.
+    .SYNOPSIS Link GPOs to tier OUs, sub-OUs and the Domain Controllers OU based on configuration.
     .DESCRIPTION
-        Reads TierMappings from the GPO config and links each GPO to the configured OU.
-        Supports both granular (subOUs) and legacy (flat gpos) formats.
-        Operations are idempotent: existing links are detected and skipped.
-        Link order is preserved as configured (first GPO listed = highest precedence within the OU).
+        Reads TierMappings and DomainControllers from the GPO config and links each GPO to the
+        configured OU. Level-specific lists (gposLevel2016 / gposLevel2025) follow -FunctionalLevels.
+        Operations are idempotent: existing links are kept (their enabled state is never changed).
+        On the Domain Controllers OU the configured order is enforced, so that these GPOs take
+        precedence over the Default Domain Controllers Policy.
     #>
     [CmdletBinding(SupportsShouldProcess = $true)]
     param (
@@ -215,110 +281,124 @@ function Set-GPOsToTiers {
             if (Test-Path -Path $_ -PathType Leaf) { return $true }
             throw "gpoConfigPath does not point to an existing file: '$_'"
         })]
-        [string]$gpoConfigPath
+        [string]$gpoConfigPath,
+
+        [Parameter()] [hashtable]$FunctionalLevels
     )
 
-    try {
-        Write-Log "`n=== Applying GPOs to Tier Model ===" -Level INFO -Color Cyan
-        Write-Log "Target Domain: $TargetDomain" -Level INFO
-        Write-Log "Root DN      : $RootDN"       -Level INFO
+    Write-Log "`n=== Applying GPOs to Tier Model ===" -Level INFO -Color Cyan
+    Write-Log "Target Domain: $TargetDomain" -Level INFO
+    Write-Log "Root DN      : $RootDN"       -Level INFO
 
-        Write-Log "-> Loading GPO configuration from: $gpoConfigPath" -Level INFO
-        $gpoConfig = Get-Content -Path $gpoConfigPath -Raw | ConvertFrom-Json
+    Write-Log "-> Loading GPO configuration from: $gpoConfigPath" -Level INFO
+    $gpoConfig = Get-Content -Path $gpoConfigPath -Raw | ConvertFrom-Json
 
-        if (-not $gpoConfig.TierMappings) {
-            Write-Error "[X] TierMappings section not found in GPO configuration"
-            return
+    if (-not $gpoConfig.TierMappings) {
+        Write-Log "[X] TierMappings section not found in GPO configuration" -Level ERROR
+        return
+    }
+    $optional = @($gpoConfig.OptionalGpos)
+
+    $dcOU = $null
+    if ($gpoConfig.DomainControllers) {
+        try { $dcOU = (Get-ADDomain -Identity $TargetDomain -ErrorAction Stop).DomainControllersContainer }
+        catch { Write-Log "[X] Cannot find the Domain Controllers OU: $($_.Exception.Message)" -Level ERROR }
+    }
+
+    $summary = [PSCustomObject]@{
+        Linked        = 0
+        AlreadyLinked = 0
+        Skipped_NoGPO = 0
+        Skipped_NoOU  = 0
+        Failed        = 0
+    }
+    # Under -WhatIf nothing was created or imported before: missing objects are expected
+    $missingLevel = if ($WhatIfPreference) { 'WARN' } else { 'ERROR' }
+
+    $plan = @(Get-GpoLinkPlan -GpoConfig $gpoConfig -TierNames $TierNames -RootDN $RootDN `
+                              -DomainControllersDN $dcOU -FunctionalLevels $FunctionalLevels)
+
+    foreach ($target in $plan) {
+        $TargetOU = $target.OU
+        Write-Log "`n  -> [$($target.Name)] OU: $TargetOU" -Level INFO -Color Cyan
+        Write-Log "     GPOs configured: $($target.GPOs.Count)" -Level DEBUG
+
+        try {
+            Get-ADOrganizationalUnit -Identity $TargetOU -ErrorAction Stop | Out-Null
+        } catch {
+            Write-Log "     [X] OU not found, skipping: $TargetOU" -Level $missingLevel
+            $summary.Skipped_NoOU += $target.GPOs.Count
+            continue
         }
 
-        $summary = [PSCustomObject]@{
-            Linked        = 0
-            AlreadyLinked = 0
-            Skipped_NoGPO = 0
-            Skipped_NoOU  = 0
-            Failed        = 0
+        try {
+            $existingLinks = @((Get-GPInheritance -Target $TargetOU -Domain $TargetDomain -ErrorAction Stop).GpoLinks)
+        } catch {
+            Write-Log "     [X] Could not enumerate existing links: $($_.Exception.Message)" -Level ERROR
+            $summary.Failed += $target.GPOs.Count
+            continue
         }
 
-        foreach ($TierName in $TierNames) {
-            Write-Log "`n-> Processing tier: $TierName" -Level INFO
-
-            $tierMapping = $gpoConfig.TierMappings.$TierName
-            if (-not $tierMapping) {
-                Write-Warning "  [!] No mapping for $TierName in configuration"
-                continue
-            }
-            if ($tierMapping.description) {
-                Write-Log "  Description: $($tierMapping.description)" -Level DEBUG
-            }
-
-            $targets = Resolve-TierSubOUMapping -TierMapping $tierMapping -TierName $TierName -RootDN $RootDN
-            if ($targets.Count -eq 0) {
-                Write-Warning "  [!] No OUs / GPOs configured for $TierName"
-                continue
-            }
-
-            foreach ($target in $targets) {
-                $TargetOU = $target.OU
-                $tierGPOs = $target.GPOs
-                Write-Log "`n  -> OU: $TargetOU" -Level INFO -Color Cyan
-                Write-Log "     GPOs configured: $($tierGPOs.Count)" -Level DEBUG
-
-                try {
-                    Get-ADOrganizationalUnit -Identity $TargetOU -ErrorAction Stop | Out-Null
-                } catch {
-                    Write-Warning "     [!] OU not found, skipping: $TargetOU"
-                    $summary.Skipped_NoOU += $tierGPOs.Count
+        $position = 0   # next precedence among the configured GPOs (1 = highest)
+        foreach ($gpoName in $target.GPOs) {
+            try {
+                $gpo = Get-GPO -Name $gpoName -Domain $TargetDomain -ErrorAction SilentlyContinue
+                if (-not $gpo) {
+                    $level = if ($gpoName -in $optional) { 'WARN' } else { $missingLevel }
+                    Write-Log "     [!] GPO not found in domain: $gpoName" -Level $level
+                    $summary.Skipped_NoGPO++
                     continue
                 }
 
-                $existingLinks = @()
-                try {
-                    $existingLinks = (Get-GPInheritance -Target $TargetOU -Domain $TargetDomain -ErrorAction Stop).GpoLinks
-                } catch {
-                    Write-Warning "     [!] Could not enumerate existing links: $($_.Exception.Message)"
-                }
-                $existingNames = @($existingLinks | ForEach-Object { $_.DisplayName })
-
-                foreach ($gpoName in $tierGPOs) {
-                    try {
-                        $gpo = Get-GPO -Name $gpoName -Domain $TargetDomain -ErrorAction SilentlyContinue
-                        if (-not $gpo) {
-                            Write-Warning "     [!] GPO not found in domain: $gpoName"
-                            $summary.Skipped_NoGPO++
-                            continue
+                $link = @($existingLinks | Where-Object { $_.DisplayName -eq $gpoName })
+                if ($link.Count -gt 0) {
+                    $position++
+                    $summary.AlreadyLinked++
+                    Write-Log "     [=] Already linked: $gpoName" -Level DEBUG
+                    if ($target.EnforceOrder) {
+                        # Read the current order again: earlier changes shift the other links
+                        $current = @((Get-GPInheritance -Target $TargetOU -Domain $TargetDomain -ErrorAction Stop).GpoLinks |
+                                     Where-Object { $_.DisplayName -eq $gpoName })[0]
+                        if ($current.Order -ne $position -and
+                            $PSCmdlet.ShouldProcess($TargetOU, "Set link order of '$gpoName' to $position")) {
+                            Set-GPLink -Name $gpoName -Target $TargetOU -Domain $TargetDomain -Order $position -ErrorAction Stop | Out-Null
+                            Add-JournalEntry -Type GpoLinkOrder -Description "Link order $gpoName on $TargetOU" -Data @{ GpoName = $gpoName; Target = $TargetOU; Domain = $TargetDomain; OldOrder = $current.Order }
                         }
-
-                        if ($existingNames -contains $gpoName) {
-                            Write-Log "     [=] Already linked: $gpoName" -Level DEBUG
-                            $summary.AlreadyLinked++
-                            continue
-                        }
-
-                        if ($PSCmdlet.ShouldProcess($TargetOU, "Link GPO '$gpoName'")) {
-                            New-GPLink -Name $gpoName -Target $TargetOU -Domain $TargetDomain -LinkEnabled Yes -ErrorAction Stop | Out-Null
-                            Add-JournalEntry -Type GpoLink -Description "Link $gpoName -> $TargetOU" -Data @{ GpoName = $gpoName; Target = $TargetOU; Domain = $TargetDomain }
-                            Write-Log "     [OK] Linked: $gpoName" -Level SUCCESS
-                            $summary.Linked++
-                        }
-                    } catch {
-                        Write-Error "     [X] Failed to link '$gpoName' to ${TargetOU}: $($_.Exception.Message)"
-                        $summary.Failed++
                     }
+                    continue
                 }
+
+                $disabled = $gpoName -in $target.Disabled
+                $linkParams = @{
+                    Name = $gpoName; Target = $TargetOU; Domain = $TargetDomain
+                    LinkEnabled = $(if ($disabled) { 'No' } else { 'Yes' })
+                }
+                if ($target.EnforceOrder) { $linkParams.Order = $position + 1 }
+
+                if ($PSCmdlet.ShouldProcess($TargetOU, "Link GPO '$gpoName' (enabled: $($linkParams.LinkEnabled))")) {
+                    New-GPLink @linkParams -ErrorAction Stop | Out-Null
+                    $position++
+                    Add-JournalEntry -Type GpoLink -Description "Link $gpoName -> $TargetOU" -Data @{ GpoName = $gpoName; Target = $TargetOU; Domain = $TargetDomain }
+                    if ($disabled) {
+                        Write-Log "     [!] Linked DISABLED (enable after validation): $gpoName" -Level WARN
+                    } else {
+                        Write-Log "     [OK] Linked: $gpoName" -Level SUCCESS
+                    }
+                    $summary.Linked++
+                }
+            } catch {
+                Write-Log "     [X] Failed to link '$gpoName' to ${TargetOU}: $($_.Exception.Message)" -Level ERROR
+                $summary.Failed++
             }
         }
-
-        Write-Log "`n=== GPO Linking Summary ===" -Level INFO -Color Cyan
-        Write-Log ("  Newly linked             : {0}" -f $summary.Linked)          -Level SUCCESS
-        Write-Log ("  Already linked           : {0}" -f $summary.AlreadyLinked)   -Level DEBUG
-        Write-Log ("  Skipped (no GPO in domain): {0}" -f $summary.Skipped_NoGPO) -Level WARN
-        Write-Log ("  Skipped (OU missing)      : {0}" -f $summary.Skipped_NoOU)  -Level WARN
-        $failedLevel = if ($summary.Failed -gt 0) { 'ERROR' } else { 'DEBUG' }
-        Write-Log ("  Failed                   : {0}" -f $summary.Failed)          -Level $failedLevel
-    } catch {
-        Write-Error "[X] Failed to apply GPOs to tier model: $_"
-        throw
     }
+
+    Write-Log "`n=== GPO Linking Summary ===" -Level INFO -Color Cyan
+    Write-Log ("  Newly linked              : {0}" -f $summary.Linked)        -Level SUCCESS
+    Write-Log ("  Already linked            : {0}" -f $summary.AlreadyLinked) -Level DEBUG
+    Write-Log ("  Skipped (no GPO in domain): {0}" -f $summary.Skipped_NoGPO) -Level WARN
+    Write-Log ("  Skipped (OU missing)      : {0}" -f $summary.Skipped_NoOU)  -Level WARN
+    Write-Log ("  Failed                    : {0}" -f $summary.Failed)        -Level $(if ($summary.Failed -gt 0) { 'WARN' } else { 'DEBUG' })
 }
 
-Export-ModuleMember -Function Import-SecurityHardeningGPOs, Set-GPOsToTiers, Resolve-TierSubOUMapping, Get-GPOsToImport, Get-GpoBackupInfo
+Export-ModuleMember -Function Import-SecurityHardeningGPOs, Set-GPOsToTiers, Resolve-TierSubOUMapping, Get-GpoLinkPlan, Get-GPOsToImport, Get-GpoBackupInfo

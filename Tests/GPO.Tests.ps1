@@ -14,9 +14,13 @@ BeforeAll {
     if (-not (Test-Path $script:ModulePath)) {
         throw "GPO module not found at: $script:ModulePath"
     }
-    # Import the module so internal helpers are available via dot-sourcing
-    # Get-GPOsToImport is internal; we re-source the module file in module scope.
-    . $script:ModulePath -ErrorAction SilentlyContinue
+    function global:Write-Log { param($Message, $Level, $Color) }
+    Import-Module $script:ModulePath -Force -DisableNameChecking
+}
+
+AfterAll {
+    Remove-Module GPO -Force -ErrorAction SilentlyContinue
+    Remove-Item function:global:Write-Log -ErrorAction SilentlyContinue
 }
 
 Describe 'Get-GPOsToImport' {
@@ -78,14 +82,6 @@ Describe 'GPO backup folder GUID validation' {
 }
 
 Describe 'Resolve-TierSubOUMapping' {
-    BeforeAll {
-        $script:gpoModule = Join-Path $PSScriptRoot '..\Modules\GPO.psm1'
-        Import-Module $script:gpoModule -Force
-    }
-    AfterAll {
-        Remove-Module GPO -Force -ErrorAction SilentlyContinue
-    }
-
     It 'parses granular subOUs format and builds correct DNs' {
         $mapping = [PSCustomObject]@{
             description = 'test'
@@ -94,7 +90,7 @@ Describe 'Resolve-TierSubOUMapping' {
                 Users        = [PSCustomObject]@{ gpos = @('GPO-C') }
             }
         }
-        $result = Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier2' -RootDN 'DC=lab,DC=local'
+        $result = @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier2' -RootDN 'DC=lab,DC=local')
 
         $result.Count | Should -Be 2
         $ws = $result | Where-Object SubOUKey -EQ 'Workstations'
@@ -108,7 +104,7 @@ Describe 'Resolve-TierSubOUMapping' {
             description = 'legacy'
             gpos = @('Legacy-GPO-1', 'Legacy-GPO-2')
         }
-        $result = Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier1' -RootDN 'DC=lab,DC=local'
+        $result = @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier1' -RootDN 'DC=lab,DC=local')
 
         $result.Count | Should -Be 1
         $result[0].OU     | Should -Be 'OU=_Tier1,DC=lab,DC=local'
@@ -123,7 +119,7 @@ Describe 'Resolve-TierSubOUMapping' {
                 Admins = [PSCustomObject]@{ gpos = @('Admin-GPO') }
             }
         }
-        $result = Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier0' -RootDN 'DC=lab,DC=local'
+        $result = @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier0' -RootDN 'DC=lab,DC=local')
 
         $rootEntry = $result | Where-Object IsRoot -EQ $true
         $rootEntry.OU | Should -Be 'OU=_Tier0,DC=lab,DC=local'
@@ -139,14 +135,80 @@ Describe 'Resolve-TierSubOUMapping' {
                 Servers = [PSCustomObject]@{ gpos = @('Server-GPO') }
             }
         }
-        $result = Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier1' -RootDN 'DC=lab,DC=local'
+        $result = @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier1' -RootDN 'DC=lab,DC=local')
         $result.Count | Should -Be 1
         $result[0].SubOUKey | Should -Be 'Servers'
     }
 
     It 'returns empty when no gpos and no subOUs' {
         $mapping = [PSCustomObject]@{ description = 'empty' }
-        $result = Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier2' -RootDN 'DC=lab,DC=local'
+        $result = @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName 'Tier2' -RootDN 'DC=lab,DC=local')
         $result.Count | Should -Be 0
+    }
+}
+
+Describe 'Get-GpoLinkPlan' {
+    BeforeAll {
+        $script:real = Get-Content (Join-Path $PSScriptRoot '..\Config\GPO_config.json') -Raw | ConvertFrom-Json
+        $script:tiers = 'Tier0', 'Tier1', 'Tier2', 'Tier1_Legacy'
+        $script:dcDN = 'OU=Domain Controllers,DC=lab,DC=local'
+        function Get-Plan($Level) {
+            @(Get-GpoLinkPlan -GpoConfig $script:real -TierNames $script:tiers -RootDN 'DC=lab,DC=local' `
+                -DomainControllersDN $script:dcDN -FunctionalLevels @{ ForestLevel = $Level })
+        }
+    }
+    It 'targets the Domain Controllers OU with an enforced order and the risky links disabled' {
+        $dc = Get-Plan 2016 | Where-Object OU -eq $script:dcDN
+        $dc.EnforceOrder | Should -BeTrue
+        $dc.GPOs | Should -Contain 'LDAP-Server-Signing-Required'
+        $dc.Disabled | Should -Contain 'NTLM-Disabled'
+    }
+    It 'links the 2016 GPOs on every computer OU below 2025' {
+        foreach ($t in Get-Plan 2016 | Where-Object { $_.GPOs -contains 'Secure-NetLogon' }) {
+            $t.GPOs | Should -Contain 'LMHASH-Disabled' -Because $t.OU
+            $t.GPOs | Should -Not -Contain 'SMB-NTLM-Disabled' -Because $t.OU
+        }
+    }
+    It 'links the 2025 GPOs on every computer OU from 2025' {
+        foreach ($t in Get-Plan 2025 | Where-Object { $_.GPOs -contains 'Secure-NetLogon' }) {
+            $t.GPOs | Should -Contain 'SMB-NTLM-Disabled' -Because $t.OU
+            $t.GPOs | Should -Not -Contain 'LMHASH-Disabled' -Because $t.OU
+        }
+    }
+    It 'links every importable GPO of the catalog somewhere' {
+        foreach ($level in 2016, 2025) {
+            $linked = @(Get-Plan $level | ForEach-Object GPOs)
+            foreach ($name in Get-GPOsToImport -FunctionalLevels @{ ForestLevel = $level } -GPOConfig $script:real) {
+                $linked | Should -Contain $name -Because "level $level"
+            }
+        }
+    }
+}
+
+Describe 'Set-GPOsToTiers on the Domain Controllers OU' {
+    BeforeAll {
+        $script:cfgFile = Join-Path $TestDrive 'gpo.json'
+        '{"TierMappings":{"Tier9":{"gpos":[]}},"DomainControllers":{"gpos":["A","B","C"],"disabledGpos":["B"]}}' | Set-Content $script:cfgFile
+        function global:Get-ADDomain { param($Identity, $ErrorAction) [PSCustomObject]@{ DomainControllersContainer = 'OU=Domain Controllers,DC=lab' } }
+        function global:Get-ADOrganizationalUnit { param($Identity, $ErrorAction) $true }
+        function global:Get-GPO { param($Name, $Domain, $ErrorAction) [PSCustomObject]@{ DisplayName = $Name } }
+        function global:Get-GPInheritance { param($Target, $Domain, $ErrorAction)
+            [PSCustomObject]@{ GpoLinks = @([PSCustomObject]@{ DisplayName = 'Default Domain Controllers Policy'; Order = 1 }) } }
+        function global:New-GPLink { param($Name, $Target, $Domain, $LinkEnabled, $Order, $ErrorAction)
+            $global:Links += "$Name|$Order|$LinkEnabled" }
+    }
+    AfterAll {
+        Remove-Item function:global:Get-ADDomain, function:global:Get-ADOrganizationalUnit, function:global:Get-GPO, function:global:Get-GPInheritance, function:global:New-GPLink -ErrorAction SilentlyContinue
+        Remove-Variable Links -Scope Global -ErrorAction SilentlyContinue
+    }
+    It 'inserts the links above the Default Domain Controllers Policy, in the configured order' {
+        $global:Links = @()
+        Set-GPOsToTiers -TargetDomain 'lab' -RootDN 'DC=lab' -TierNames 'Tier9' -gpoConfigPath $script:cfgFile
+        $global:Links | Should -Be @('A|1|Yes', 'B|2|No', 'C|3|Yes')
+    }
+    It 'creates no link under -WhatIf' {
+        $global:Links = @()
+        Set-GPOsToTiers -TargetDomain 'lab' -RootDN 'DC=lab' -TierNames 'Tier9' -gpoConfigPath $script:cfgFile -WhatIf
+        $global:Links.Count | Should -Be 0
     }
 }

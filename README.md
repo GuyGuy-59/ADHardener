@@ -70,10 +70,10 @@ A compromise of privileged identities, Domain Controllers, or administrative wor
 ADHardened is designed to be:
 
 * **Idempotent** — safe to run repeatedly.
-* **Auditable** — every execution generates logs and state snapshots.
-* **Reversible** — changes are backed up before modification whenever possible.
+* **Auditable** — every execution generates a log and a rollback journal.
+* **Reversible** — the previous value of every change is recorded before modification whenever possible.
 * **Modular** — individual security functions can be enabled or disabled.
-* **Dry-run friendly** — changes can be previewed using `-DryRun` and `-WhatIf`.
+* **Preview friendly** — every change can be previewed with `-WhatIf`; `-DryRun` lists the enabled functions.
 
 ---
 
@@ -118,6 +118,8 @@ ADHardened is designed to be:
 * BitLocker prerequisites
 * Pre-Windows 2000 group lockdown
 * Tier 0 account delegation protection
+* Tier 0 administrators added to `Protected Users`, rescue account excepted
+* Print Spooler disabled on domain controllers (`Spooler-Disabled` GPO)
 * Privileged group auditing
 * Authentication Policy Silos
 * Tier OU ACL delegation
@@ -126,6 +128,7 @@ ADHardened is designed to be:
 ### Reporting
 
 * `-ReportOnly` mode: read-only evaluation of every control
+* Risky account audit and AD CS audit (ESC1 to ESC8)
 * Self-contained HTML report, plus CSV and JSON, with a compliance score (overall and per category)
 
 ### Operational Safety
@@ -133,7 +136,7 @@ ADHardened is designed to be:
 * Preflight environment validation
 * Centralized logging
 * Severity-based log levels
-* JSON state baseline capture
+* Error summary and non-zero exit code when an operation fails
 * Best-effort rollback driven by one rollback journal per run
 * `-WhatIf` support
 * `-DryRun` mode
@@ -199,6 +202,7 @@ The goal is to prevent administrative credentials from being reused across secur
 * Active Directory forest/domain functional level ≥ Windows Server 2008 R2
 
 > The Active Directory Recycle Bin requires a forest functional level of at least Windows Server 2008 R2.
+> The Authentication Policy Silo requires a domain functional level of at least Windows Server 2012 R2.
 
 ---
 
@@ -226,22 +230,20 @@ restore.ps1
 
 ---
 
-### Recommended: Dry Run
+### Recommended: preview first
 
-Before applying changes:
+```powershell
+.\adhardened.ps1 -WhatIf
+```
+
+Lists every change that would be made, without applying any. No rollback journal is created.
+On a domain where nothing has been deployed yet, missing OUs and GPOs are reported as warnings.
 
 ```powershell
 .\adhardened.ps1 -DryRun
 ```
 
-Dry-run mode:
-
-* Validates the environment.
-* Checks required modules.
-* Checks permissions and connectivity.
-* Captures the current state baseline.
-* Displays which actions would be performed.
-* Does not modify Active Directory.
+Runs the preflight checks and only lists which functions are enabled.
 
 ---
 
@@ -274,19 +276,31 @@ Each line has a `Status`:
 | `NotApplicable` | Cannot be evaluated (OU missing, GPO without backup in the repository...) - not scored |
 | `Error` | The check itself failed - not scored |
 
+#### Risky accounts (`Account risks`)
+
+| Id | Finding (enabled accounts only) |
+| --- | --- |
+| `RISK-01` | Kerberoastable user accounts (SPN on a user) |
+| `RISK-02` | No Kerberos pre-authentication (AS-REP roasting) |
+| `RISK-03` | Unconstrained delegation outside domain controllers |
+| `RISK-04` / `RISK-05` | Inactive users / computers |
+| `RISK-06` | Age of the `krbtgt` password |
+
+Thresholds are in `Global_config.json`: `"RiskAudit": { "InactiveDays": 90, "KrbtgtMaxAgeDays": 180 }`.
+
+#### AD CS (`AD CS`)
+
+Runs only when an Enterprise CA is published in the forest, otherwise one `NotApplicable` line.
+Checks ESC1 to ESC8. Know the limits before relying on a `Compliant` result:
+
+* Only broad principals are considered (Everyone, Anonymous, Authenticated Users, Users, Domain Users,
+  Domain Computers). A template open to a large custom group is not reported; deny ACEs are ignored.
+* ESC6 and ESC7 read the registry of the CA: the `Remote Registry` service must be reachable, otherwise `Error`.
+* ESC8 only probes `/certsrv/`. HTTPS-only web enrollment needs a manual check of Extended Protection.
+
 `Score = Compliant / (Compliant + NonCompliant)`, reported overall and per category. The column
 `ConfiguredToApply` shows whether the control is enabled in `Global_config.json`, so you can tell
 "not yet applied" from "not intended".
-
----
-
-### WhatIf mode
-
-```powershell
-.\adhardened.ps1 -WhatIf
-```
-
-All Active Directory modification functions support `-WhatIf` where applicable.
 
 ---
 
@@ -316,13 +330,13 @@ Not recommended (the run cannot be restored afterwards):
 .\adhardened.ps1 -SkipBackup
 ```
 
-### Also capture the legacy state baseline
+### Exit codes
 
-```powershell
-.\adhardened.ps1 -LegacyStateBackup
-```
-
----
+| Code | Meaning |
+| --- | --- |
+| `0` | Success |
+| `1` | Aborted (preflight, configuration or fatal error) |
+| `2` | Finished, but at least one operation failed: see the log. The journal is marked `CompletedWithErrors` |
 
 ---
 
@@ -331,7 +345,7 @@ Not recommended (the run cannot be restored afterwards):
 ### Logs
 
 ```text
-logs/adhardened_YYYYMMDD_HHMMSS.log
+logs/sec_ad_YYYYMMDD_HHMMSS.log
 ```
 
 ### Rollback journal (one file per run)
@@ -348,16 +362,6 @@ reports/hardening_report_YYYYMMDD_HHMMSS.html
 reports/hardening_report_YYYYMMDD_HHMMSS.csv
 reports/hardening_report_YYYYMMDD_HHMMSS.json
 ```
-
-### Legacy backups (only with `-LegacyStateBackup` or older versions)
-
-```text
-backups/state_backup_YYYYMMDD_HHMMSS.json
-backups/acl/acl_*.json
-backups/preWin2000_members_*.json
-```
-
----
 
 <a id="configuration"></a>
 
@@ -394,12 +398,30 @@ Example:
         "NewTier0AuthenticationPolicySilo": false,
         "LockPreWindows2000Group": false,
         "GetPrivilegedGroupAudit": false,
-        "SetTier0AccountSensitive": false
+        "SetTier0AccountSensitive": false,
+        "AddTier0ToProtectedUsers": false
     }
 }
 ```
 
 Security-sensitive functions are disabled by default and must be explicitly enabled.
+
+#### Protected Users (`AddTier0ToProtectedUsers`)
+
+Adds the users of `_Tier0\Admins`, `Tier0_Admins`, Domain / Enterprise / Schema Admins to `Protected Users`.
+Protected accounts cannot use NTLM, DES/RC4 or delegation, their credentials are not cached and their TGT
+lasts 4 hours.
+
+* The built-in Administrator (RID 500) and the accounts in `BreakGlassAccounts` are never added.
+  At least one of them must be an enabled Domain Admin outside the group, otherwise nothing changes.
+* Disabled accounts and accounts with an SPN are skipped.
+* Additions are recorded in the rollback journal.
+* Accounts whose password was set before the domain reached functional level 2008 have no AES key:
+  reset their password first.
+
+```json
+"BreakGlassAccounts": [ "breakglass-t0" ]
+```
 
 ---
 
@@ -507,6 +529,12 @@ Responsibilities:
 
 ---
 
+### RiskAudit.psm1 / ADCSAudit.psm1
+
+Read-only audits added to the report: risky accounts, and AD CS misconfigurations.
+
+---
+
 ### Reporting.psm1
 
 Read-only hardening report.
@@ -533,24 +561,6 @@ Checks:
 
 ---
 
-### StateManagement.psm1
-
-Legacy state baseline (superseded by `Journal.psm1`, kept for older backups and `-LegacyStateBackup`).
-
-Responsibilities:
-
-* AD baseline capture
-* OU state
-* Group state
-* GPO links
-* Domain attributes
-* Account delegation flags
-* Authentication Policy Silos
-* Privileged group membership
-* Best-effort restoration
-
----
-
 ### GPO.psm1
 
 GPO management.
@@ -559,7 +569,8 @@ Responsibilities:
 
 * GPO import
 * GPO detection
-* Granular linking
+* Granular linking, including the Domain Controllers OU
+* Functional-level specific links
 * Idempotent GPO deployment
 
 ---
@@ -637,6 +648,37 @@ Example:
 ```
 
 The special `_root` key can be used to link a GPO directly to the tier root OU.
+
+---
+
+### Domain Controllers
+
+Domain controllers stay in the built-in `Domain Controllers` OU. The `DomainControllers` section of
+`GPO_config.json` lists the GPOs linked there:
+
+* The links are inserted **above the Default Domain Controllers Policy**, in the configured order
+  (that default policy sets LDAP server signing to `Negotiate`, which would otherwise win).
+* GPOs listed in `disabledGpos` are created as **disabled links**. Enable each one once validated:
+
+| Disabled link | Why |
+| --- | --- |
+| `NTLM-Disabled` | Denies NTLM for the **whole domain**. Review the `NTLM-Audit-Enabled` events first |
+| `SMBv3.1.1-Enforced` | Older clients lose access to SYSVOL / NETLOGON |
+| `VBS-Enabled` | Turns on Credential Guard with UEFI lock, not recommended on domain controllers |
+| `RPC-Hardened` | CIS reserves these settings to member servers |
+
+```powershell
+Set-GPLink -Name 'NTLM-Disabled' -Target (Get-ADDomain).DomainControllersContainer -LinkEnabled Yes
+```
+
+The enabled links **change domain controller behavior** (LDAP signing and channel binding required,
+firewall, AES Kerberos...). Test in a lab first. Security settings coming from `GptTmpl.inf` stay in
+the registry after a GPO is unlinked: set them back explicitly if you need to revert them on a DC.
+
+### Functional level specific GPOs
+
+`gposLevel2016` (forest level below 2025, up to 2016) and `gposLevel2025` (2025 and later) in a
+mapping entry are linked only when the forest level matches.
 
 ---
 
@@ -874,6 +916,12 @@ Behavior:
 * One confirmation for the whole journal; `-WhatIf` lists every entry that would be undone.
 * A failing entry is reported and skipped, the others are still processed.
 * Undone entries are marked `RestoredAt`; they are not replayed unless `-Force` is given.
+* `-LastJournal` picks the most recent run (by the date in the file name).
+* Exit code `2` when at least one entry could not be restored.
+
+The journal is the only rollback mechanism. The former `state_backup_*`, `acl_*` and
+`preWin2000_members_*` files are no longer produced or restored; to restore one, use a release of the
+repository that still contains `StateManagement.psm1`.
 
 | Entry type | Recorded by | Undo |
 | --- | --- | --- |
@@ -884,165 +932,10 @@ Behavior:
 | `AccountNotDelegated` | Tier 0 sensitive accounts | Previous flag restored |
 | `GpoImport` | GPO import | GPO removed if created, otherwise previous content re-imported from `gpo_preimport_*` |
 | `GpoLink` | GPO linking | Link removed |
+| `GpoLinkOrder` | Reordered link on the Domain Controllers OU | Previous order restored |
 | `Pso`, `PsoSubject` | Fine-grained password policies | PSO removed / previous settings restored; subject removed |
 | `SiloMember` | Authentication policy silo members | Silo assignment cleared |
 | `Irreversible` | Recycle Bin, LAPS schema, updated existing policy / silo | Reported as a manual action |
-
----
-
-### Legacy backup types
-
-Older runs (and `-LegacyStateBackup`) produce separate per-type backups, still restorable below.
-
-### Available backup types
-
-#### State backups
-
-```text
-backups/state_backup_*.json
-```
-
-Contain:
-
-* OUs
-* Groups
-* GPO links
-* Domain attributes
-* Account delegation flags
-* Authentication Policy Silos
-* Privileged group membership
-
-#### ACL backups
-
-```text
-backups/acl/acl_*.json
-```
-
-#### Pre-Windows 2000 backups
-
-```text
-backups/preWin2000_members_*.json
-```
-
----
-
-### List available backups
-
-```powershell
-.\restore.ps1 -List
-```
-
----
-
-### Preview a state restore
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile .\backups\state_backup_YYYYMMDD_HHMMSS.json `
-    -All `
-    -WhatIf
-```
-
-The restore preview shows:
-
-* Domain attributes to revert
-* GPO links to add or remove
-* Groups and OUs to delete
-* Sensitive flags to revert
-* Authentication Policy Silos to delete
-* Privileged group membership changes
-
----
-
-### Restore domain attributes
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -IncludeDomainAttrs
-```
-
----
-
-### Restore GPO links
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -IncludeGPOLinks
-```
-
----
-
-### Restore AccountNotDelegated flags
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -IncludeAccountDelegation
-```
-
----
-
-### Restore Authentication Policy Silos
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -IncludeSilos
-```
-
----
-
-### Restore privileged group membership
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -IncludePrivilegedGroups
-```
-
----
-
-### Restore everything
-
-```powershell
-.\restore.ps1 `
-    -StateBackupFile <path> `
-    -All
-```
-
----
-
-### Restore an OU ACL
-
-```powershell
-.\restore.ps1 `
-    -ACLBackupFile .\backups\acl\acl_OU_Tier0.json
-```
-
----
-
-### Restore Pre-Windows 2000 group members
-
-```powershell
-.\restore.ps1 `
-    -PreWin2000BackupFile .\backups\preWin2000_members_YYYYMMDD_HHMMSS.json
-```
-
----
-
-### Backward compatibility
-
-Older state backup files are handled transparently.
-
-Missing sections such as:
-
-* `AccountNotDelegated`
-* `AuthNPolicySilos`
-* `PrivilegedGroups`
-
-are safely ignored during restore.
 
 ---
 
@@ -1080,6 +973,43 @@ Before using it in production:
 * Monitor Domain Controller security logs after changes.
 * Maintain a documented rollback procedure.
 * Test restoration procedures regularly.
+
+### AppLocker is not a security boundary: add App Control for Business (WDAC)
+
+The `Applocker-Enabled` GPO reduces the attack surface but cannot close every bypass. It is shipped in **audit mode**. For a real security boundary, Microsoft recommends **App Control for Business** (formerly WDAC) as a complement: it also controls kernel drivers and applies to administrators. ADHardened does **not** deploy it.
+
+Suggested deployment path:
+
+1. Pick a reference workstation or PAW with a clean, representative software set.
+2. Start from a Microsoft template in `C:\Windows\schemas\CodeIntegrity\ExamplePolicies` (for example `AllowMicrosoft.xml`), or use the App Control Wizard. Add rules for your own applications.
+3. Keep **audit mode** (rule option `3`) and compile the policy:
+
+   ```powershell
+   Copy-Item C:\Windows\schemas\CodeIntegrity\ExamplePolicies\AllowMicrosoft.xml .\AppControl.xml
+   Set-RuleOption -FilePath .\AppControl.xml -Option 3     # audit mode
+   ConvertFrom-CIPolicy -XmlFilePath .\AppControl.xml -BinaryFilePath .\SIPolicy.p7b
+   ```
+
+4. Deploy to a pilot OU only. By GPO: `Computer Configuration > Administrative Templates > System > Device Guard > Deploy App Control for Business`, pointing to the `.p7b` on a share readable by the computer accounts. GPO deployment only supports the single policy format; use Intune or `CiTool.exe` for multiple policies.
+5. Review the events in `Microsoft-Windows-CodeIntegrity/Operational` (`3076` = would be blocked, `3077` = blocked) and complete the rules.
+6. Remove option `3` (`Set-RuleOption -FilePath .\AppControl.xml -Option 3 -Delete`), recompile, and extend ring by ring.
+
+Before enforcing, keep a recovery path (tested removal procedure, BitLocker recovery keys): a wrong kernel-mode rule can prevent a machine from booting.
+
+References:
+
+* Microsoft: [App Control for Business overview](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/appcontrol)
+* Microsoft: [App Control and AppLocker compared](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/appcontrol-and-applocker-overview)
+* Microsoft: [Design guide](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/appcontrol-design-guide)
+* Microsoft: [Policy for fully managed devices](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/create-appcontrol-policy-for-fully-managed-devices)
+* Microsoft: [Deployment guide](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/deployment/appcontrol-deployment-guide)
+* Microsoft: [Deployment with Group Policy](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/deployment/deploy-appcontrol-policies-using-group-policy)
+* Microsoft: [Operational guide (events, debugging)](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/operations/appcontrol-operational-guide)
+* Microsoft: [Applications that can bypass App Control](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/applications-that-can-bypass-appcontrol)
+* Microsoft: [Recommended driver block rules](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/app-control-for-business/design/microsoft-recommended-driver-block-rules)
+* Tools: [App Control Wizard](https://webapp-wdac-wizard.azurewebsites.net/), [WDAC Toolkit](https://github.com/MicrosoftDocs/WDAC-Toolkit)
+* Community: [Harden Windows Security wiki](https://github.com/HotCakeX/Harden-Windows-Security/wiki)
+* AppLocker: [ANSSI technical note](https://messervices.cyber.gouv.fr/documents-guides/np_applocker_notetech-v2.pdf) (French), [AaronLocker](https://github.com/microsoft/AaronLocker), [Ultimate AppLocker Bypass List](https://github.com/api0cradle/UltimateAppLockerByPassList)
 
 ---
 
@@ -1124,7 +1054,6 @@ The test runner automatically installs Pester 5 or later if required.
 * [x] PowerShell 7 compatibility fallback
 * [x] `-WhatIf` support
 * [x] `-DryRun` support
-* [x] AD state baseline capture
 * [x] Best-effort rollback
 * [x] Tiered OU structure
 * [x] Tier-specific GPO linking
@@ -1136,7 +1065,7 @@ The test runner automatically installs Pester 5 or later if required.
 * [x] Offline Pester test suite
 * [x] Modular PowerShell architecture
 * [x] Granular GPO linking per sub-OU
-* [x] State restore for hardening changes
+* [x] GPO linking on the Domain Controllers OU
 * [x] `-ReportOnly` mode with HTML / CSV / JSON report and compliance score
 * [x] Fine-Grained Password Policies (PSO)
 * [x] Firewall, WinRM and legacy feature removal GPOs

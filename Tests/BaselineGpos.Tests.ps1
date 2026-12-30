@@ -133,6 +133,56 @@ Describe 'PowerShellv2-Disabled' {
     }
 }
 
+Describe 'Applocker-Enabled' {
+    BeforeAll { $script:al = Get-GpoPol 'Applocker-Enabled'; $script:k = 'Software\Policies\Microsoft\Windows\SrpV2' }
+    BeforeAll {
+        $script:rules = @($script:al.Keys | Where-Object { $_ -like '*|Value' } | ForEach-Object {
+            [PSCustomObject]@{ Collection = ($_ -split '\\')[5]; Rule = ([xml]$script:al[$_]).DocumentElement }
+        })
+    }
+    It 'is in audit mode for every rule collection' {
+        foreach ($c in 'Appx', 'Dll', 'Exe', 'Msi', 'Script') { $script:al["$($script:k)\$c|EnforcementMode"] | Should -Be 0 -Because $c }
+    }
+    It 'contains well-formed rules that keep administrators allowed' {
+        $script:rules.Count | Should -Be 16
+        @($script:rules | Where-Object { $_.Rule.UserOrGroupSid -eq 'S-1-5-32-544' }).Count | Should -Be 4
+    }
+    It 'excludes the risky binaries by publisher from both Exe path rules' {
+        $exe = @($script:rules | Where-Object { $_.Collection -eq 'Exe' -and $_.Rule.Name -match 'Program Files|Windows folder' })
+        $exe.Count | Should -Be 2
+        foreach ($r in $exe) {
+            $names = @($r.Rule.Exceptions.FilePublisherCondition.BinaryName)
+            foreach ($b in 'MSHTA.EXE', 'MSBUILD.EXE', 'INSTALLUTIL.EXE', 'REGSVR32.EXE', 'WMIC.EXE') { $names | Should -Contain $b }
+        }
+    }
+    It 'excludes the user-writable Windows folders from the Exe and Dll rules' {
+        foreach ($r in @($script:rules | Where-Object { $_.Collection -in 'Exe', 'Dll' -and $_.Rule.Name -match 'Windows folder' })) {
+            foreach ($p in '%WINDIR%\Temp\*', '%WINDIR%\Tasks\*', '%SYSTEM32%\spool\drivers\color\*') {
+                @($r.Rule.Exceptions.FilePathCondition.Path) | Should -Contain $p
+            }
+        }
+    }
+    It 'never allows Everyone any publisher, nor scripts from the whole Windows folder' {
+        foreach ($r in @($script:rules | Where-Object { $_.Rule.UserOrGroupSid -eq 'S-1-1-0' })) {
+            $r.Rule.Conditions.FilePublisherCondition.PublisherName | Should -Not -Be '*'
+            if ($r.Collection -eq 'Script') { $r.Rule.Conditions.FilePathCondition.Path | Should -Not -Be '%WINDIR%\*' }
+        }
+    }
+    It 'starts the Application Identity service automatically' {
+        $b = Get-GpoBackupInfo -BackupPath $script:GpoDir | Where-Object Name -eq 'Applocker-Enabled' | Select-Object -First 1
+        Get-Content (Join-Path $b.Folder 'DomainSysvol\GPO\Machine\microsoft\windows nt\SecEdit\GptTmpl.inf') -Raw |
+            Should -Match '"AppIDSvc",2'
+    }
+}
+
+Describe 'Exploit-Guard-ASR-Enabled' {
+    It 'contains the value that activates the ASR rules' {
+        $pol = Get-GpoPol 'Exploit-Guard-ASR-Enabled'
+        $pol['SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR|ExploitGuard_ASR_Rules'] | Should -Be 1
+        @($pol.Keys | Where-Object { $_ -like '*\ASR\Rules|*' }).Count | Should -Be 19
+    }
+}
+
 Describe 'Tier linking of the network baseline GPOs' {
     BeforeAll { $script:cfg = Get-Content (Join-Path $script:RepoRoot 'Config\GPO_config.json') -Raw | ConvertFrom-Json }
     It 'the old WinRM-Hardened name is gone' {

@@ -47,6 +47,7 @@ This document catalogs the Group Policy Objects included in this repository. It 
   - SMB-Server-Signing-Enabled
   - SMBv1-Disabled
   - SMBv3.1.1-Enforced
+  - Spooler-Disabled
   - SSDP-Disabled
   - TLS-Hardened
   - UAC-Hardened
@@ -75,7 +76,7 @@ Note: The exact availability of some GPOs depends on your backup set. Always ver
 
 | GPO | Level | Key settings (verified or intended) | Source GUID | Verified |
 | --- | --- | --- | --- | --- |
-| Applocker-Enabled | Common | Enforce AppLocker rules (Publisher/Path/Hash) | - | No |
+| [Applocker-Enabled](#applocker-enabled) | Common | AppLocker in **Audit only** mode (Exe, DLL, Script, MSI, packaged apps) with publisher exceptions for risky Microsoft binaries; 16-bit applications disabled; Application Identity service set to Automatic | {CCAB9B54-5294-55A8-A919-03BDDD228424} | Yes |
 | [Bitlocker-Enabled](#bitlocker-enabled) | Common | XTS-AES 256 OS/Fixed/Removable; Recovery to AD DS; Require TPM; allow PIN/key | {5C1EB31B-82CB-431D-8C07-10F6082753E0} | Yes |
 | [Bloodhound-Mitigation](#bloodhound-mitigation) | Common | SrvsvcSessionInfo registry modification | {EA4C09BE-91A2-4195-A274-139F8E6AC10E} | Yes |
 | [Exploit-Guard-ASR-Enabled](#exploit-guard-asr-enabled) | Common | Windows Defender ASR rules enabled in Audit mode (value 2) (19 rules including LSASS protection, Office macro blocking, ransomware protection) | {7E6A7DF9-2F13-4BC2-9C56-425B5406B9EF} | Yes |
@@ -118,6 +119,7 @@ Note: The exact availability of some GPOs depends on your backup set. Always ver
 | [SMB-Server-Signing-Enabled](#smb-server-signing-enabled) | Common | Server signing if/always: Enabled | {5AC6D5C8-5249-4426-AA7A-577D3D528ED9} | Yes |
 | [SMBv1-Disabled](#smbv1-disabled) | Common | HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters\SMB1 = 0 | {F46D16FB-8E4F-4F59-94BA-36235DB3C1DC} | Yes |
 | [SMBv3.1.1-Enforced](#smbv311-enforced) | Common | Mandate the minimum version of SMB: LanmanServer and LanmanWorkstation MinSmb2Dialect = 0x0311 | {0CCD8804-42C1-41A4-80CC-2887480AB6CE} | Yes |
+| [Spooler-Disabled](#spooler-disabled) | Domain Controllers | Print Spooler service: Disabled | {8D03ED58-49FF-5771-8A47-594A00F4929F} | Yes |
 | [SSDP-Disabled](#ssdp-disabled) | Common | SSDPSRV service: Disabled | {EDC5829D-249C-42D7-BCF7-14B6B8C4FA84} | Yes |
 | [TLS-Hardened](#tls-hardened) | Common | Disable SSL 3.0 and TLS 1.0/1.1 (Client/Server): Enabled=0, DisabledByDefault=1; enable TLS 1.2/1.3: Enabled=1, DisabledByDefault=0 | {C27D4D62-2CC0-4791-A902-2920025E9472} | Yes |
 | [UAC-Hardened](#uac-hardened) | Common | EnableLUA=1; PromptOnSecureDesktop=1; FilterAdministratorToken=1; ConsentPromptBehaviorAdmin=2; ConsentPromptBehaviorUser=1; EnableVirtualization=1 | {2DF4B0F0-D78F-4E19-9969-BE1C6239F75E} | Yes |
@@ -133,11 +135,11 @@ Note: The exact availability of some GPOs depends on your backup set. Always ver
 
 > **Source GUID** is the backup folder in `GPO\` that `ImportSecurityHardeningGPOs` imports. When a GPO has several backups, only the **most recent** one is imported (older backups of the same GPO are ignored). Settings below were read from those backups (`registry.pol`, Group Policy Preferences `Registry.xml`, `GptTmpl.inf`, `audit.csv`, scripts) and checked against `gpreport.xml`.
 >
-> Two backups are present but are **not** in the catalog and are never imported: `Default Domain Policy` (password policy: minimum length 7, history 24, maximum age 42 days, complexity enabled, no lockout; Kerberos ticket lifetimes) and `Default Domain Controllers Policy` (LDAP server signing = Negotiate (1), NetLogon sign or seal, SMB signing, default user rights). Password and lockout hardening is handled by the fine-grained password policies (`Config/PSO_config.json`), see the README.
+> The `Default Domain Policy` and `Default Domain Controllers Policy` backups are deliberately not part of the repository: they are specific to the domain they were taken from. Password and lockout hardening is handled by the fine-grained password policies (`Config/PSO_config.json`), see the README.
 
 ### GPO details (alphabetical)
 
-- Applocker-Enabled: Enables AppLocker rules (publisher/path/hash) to restrict unapproved code execution.
+- Applocker-Enabled: AppLocker baseline following the ANSSI technical note, in **Audit only** mode. Nothing is blocked; events 8003 / 8006 (`Microsoft-Windows-AppLocker` logs) show what would be. See [verified settings](#applocker-enabled).
 - Bitlocker-Enabled: Enforces BitLocker drive encryption, recovery key escrow to AD, TPM usage, and strong algorithms.
 - Exploit-Guard-ASR-Enabled: Enables Windows Defender Attack Surface Reduction (ASR) rules in Audit mode to log common attack techniques including credential theft, malicious scripts, Office macros, and ransomware.
 - Exploit-Guard-CFA-Enabled: Enables Windows Defender Controlled Folder Access to protect folders from untrusted applications and prevent ransomware attacks.
@@ -192,16 +194,41 @@ Note: The exact availability of some GPOs depends on your backup set. Always ver
 - WPAD-Computer-Disabled: Disables WPAD in the computer context.
 - WPAD-User-Disabled: Disables WPAD in the user context.
 - WScript-Disabled: Disables Windows Script Host when not required.
+- Spooler-Disabled: Disables the Print Spooler on domain controllers (PrintNightmare, authentication coercion).
 
-### Recommended linking
+### Linking applied by the configuration
 
-- Domain Controllers (Tier 0): Kerberos*, LDAP*, Secure-NetLogon, SMB-Server-Signing-Enabled, NTLM-*, TLS-Hardened, Logs.*
-- Member Servers (Tier 1): AppLocker (after testing), RDP-*, RPC-Hardened, SMB-Client/Server-Signing, TLS-Hardened, Logs.*
-- Workstations (Tier 2): AppLocker, disable LLMNR/mDNS/SSDP/WPAD/WScript, ScreenLock, UAC, PowerShell hardening, SMBv1-Disabled.
+`Config/GPO_config.json` is the reference. In short:
+
+- Domain Controllers OU: the computer GPOs of the Tier 0 servers, above the Default Domain Controllers Policy. `NTLM-Disabled`, `RPC-Hardened`, `SMBv3.1.1-Enforced` and `VBS-Enabled` are linked **disabled**, see the README. `Spooler-Disabled` is linked here only.
+- Tier server, PAW and workstation OUs: computer GPOs; `SMBv3.1.1-Enforced` and `VBS-Enabled` are not linked on legacy servers.
+- Tier admin and user OUs: user-side GPOs.
+- `LMHASH-Disabled` and `NBT-NS-Disabled` (forest level up to 2016), `NBT-NS-New-Disabled`, `SMB-Client-Encrypt-Required` and `SMB-NTLM-Disabled` (2025): linked on every computer OU according to the forest level.
+- `Applocker-Enabled`: linked on PAW and workstation OUs, in audit mode.
 
 Always validate in pre-production, monitor NTLM audit before enforcement, and test for application compatibility (AppLocker/PowerShell/TLS).
 
 ## Verified settings from backups
+<a id="applocker-enabled"></a>
+### Applocker-Enabled
+
+Reference: [ANSSI DAT-NT-13, software restriction policy with AppLocker](https://messervices.cyber.gouv.fr/documents-guides/np_applocker_notetech-v2.pdf) (French).
+
+- Enforcement: **Audit only** for the five rule collections (Executable, DLL, Script, Windows Installer, Packaged apps)
+- Application Identity service (`AppIDSvc`): Automatic
+- 16-bit applications (`VDMDisallowed`): blocked (R20)
+- Local administrators: allowed everything (Executable, DLL, Script, Windows Installer)
+- Executable and DLL rules for Everyone: `Program Files`, `Windows`, Microsoft Defender platform folder (R11)
+  - Excluded from `Windows` (user-writable, R8 / R12): `Tasks`, `Temp`, `tracing`, `Registration\CRMLog`, `debug\WIA`, `servicing\Packages`, `servicing\Sessions`, and under System32 / SysWOW64: `Tasks`, `Tasks_Migrated`, `FxsTmp`, `com\dmp`, `Microsoft\Crypto\RSA\MachineKeys`, `spool\PRINTERS`, `spool\SERVERS`, `spool\drivers\color`, `AppLocker`
+- Executable rules only: risky Microsoft binaries excluded by publisher (R15 / R16), among them `mshta`, `msbuild`, `InstallUtil`, `regsvr32`, `regasm`, `regsvcs`, `cmstp`, `wmic`, `cscript`, `wscript`, `csc`, `dotnet`, `wsl`, `cdb`, `windbg`
+- Script rules for Everyone: `Program Files`, Windows PowerShell system modules, scripts signed by Microsoft (R10)
+- Windows Installer rules for Everyone: Windows Installer cache only
+- Packaged app rules for Everyone: apps published by Microsoft Corporation or Microsoft Windows
+
+Deviations from the note: `Program Files` is allowed as a whole (R9) and packaged apps are allowed by publisher, not one by one (R14).
+
+To check a machine for remaining bypasses, run `.\Tests\Find-AppLockerBypass.ps1`. To enforce, review the audit events first, then set each rule collection to *Enforce rules*. AppLocker is not a security boundary: see the App Control for Business section of the README.
+
 <a id="bitlocker-enabled"></a>
 ### Bitlocker-Enabled
 
@@ -891,6 +918,14 @@ Always validate in pre-production, monitor NTLM audit before enforcement, and te
   - **Category**: Network/SMB
   - **Compatibility**: Requires Windows 10 1607+ / Windows Server 2016+ on all SMB peers. Combine with SMBv1-Disabled and SMB-Client/Server-Signing-Enabled.
   - **Note**: Must be deployed alongside SMBv1-Disabled. Verify all SMB-dependent applications and devices support SMBv3.1.1 before enforcing.
+
+<a id="spooler-disabled"></a>
+### Spooler-Disabled
+
+- Print Spooler service (`Spooler`): Disabled
+  - **Scope**: Domain Controllers OU only
+  - **Security Benefit**: Removes PrintNightmare and the "printer bug" (MS-RPRN) authentication coercion on domain controllers
+  - **Impact**: No printing from a DC, and DCs no longer prune stale printers published in Active Directory
 
 <a id="ssdp-disabled"></a>
 ### SSDP-Disabled

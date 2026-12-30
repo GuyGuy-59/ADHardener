@@ -17,10 +17,26 @@ param(
     [switch]$CI
 )
 
+# The tests define fake AD cmdlets as global functions. Run them in a child process so that
+# none of them can stay in the caller's session and shadow the real cmdlets afterwards.
+if (-not $env:ADHARDENER_TEST_CHILD) {
+    $env:ADHARDENER_TEST_CHILD = '1'
+    try {
+        $hostExe = (Get-Process -Id $PID).Path
+        $childArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath)
+        if ($CI) { $childArgs += '-CI' }
+        & $hostExe @childArgs
+    } finally {
+        Remove-Item Env:\ADHARDENER_TEST_CHILD -ErrorAction SilentlyContinue
+    }
+    exit $LASTEXITCODE
+}
+
 # Ensure Pester 5+
 $pester = Get-Module -ListAvailable -Name Pester | Sort-Object Version -Descending | Select-Object -First 1
 if (-not $pester -or $pester.Version.Major -lt 5) {
     Write-Host "Installing Pester 5+..." -ForegroundColor Yellow
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -SkipPublisherCheck -Scope CurrentUser
 }
 Import-Module Pester -MinimumVersion 5.0.0

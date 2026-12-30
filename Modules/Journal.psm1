@@ -10,16 +10,18 @@
 
     Restore-RunJournal replays the entries in REVERSE order (last change undone first), which
     guarantees that children are removed before their parents and links before GPOs.
-    It replaces the separate per-type backups (state_backup_*, acl_*, preWin2000_members_*).
+    It is the only rollback mechanism of the project.
 
     Entry types and how they are undone:
       AdAttribute     Set-ADObject back to the previous value (or clear it if it did not exist)
       AdObjectCreated Remove the object (OU, group, authentication policy / silo) if it has no children
       AdAcl           Restore the previous security descriptor (SDDL)
       GroupMember     Re-add a member removed from a group
+      GroupMemberAdded     Remove a member added to a group
       AccountNotDelegated  Restore the previous flag
       GpoImport       Remove the GPO if it was created, otherwise re-import its pre-run backup
       GpoLink         Remove the GPO link
+      GpoLinkOrder    Put an existing GPO link back to its previous order
       Pso             Remove the PSO if it was created, otherwise restore its previous settings
       PsoSubject      Remove the PSO subject
       SiloMember      Clear the silo / policy assignment of the account and revoke access
@@ -96,7 +98,7 @@ function Start-RunJournal {
 
 function Stop-RunJournal {
     [CmdletBinding()]
-    param([ValidateSet('Completed', 'Failed')] [string]$Status = 'Completed')
+    param([ValidateSet('Completed', 'CompletedWithErrors', 'Failed')] [string]$Status = 'Completed')
 
     if (-not $script:RunJournal) { return }
     $script:RunJournal.Header.FinishedAt = (Get-Date -Format 'o')
@@ -146,8 +148,11 @@ function Get-RunJournalFiles {
     [CmdletBinding()]
     param([Parameter(Mandatory)] [string]$JournalDirectory)
     if (-not (Test-Path $JournalDirectory)) { return @() }
+    # Newest run first, from the name (rollback_<date>_<time>[_n].json): a restore rewrites the
+    # journal it replays, so LastWriteTime does not reflect the order of the runs
     return @(Get-ChildItem -Path $JournalDirectory -Filter 'rollback_*.json' -File -ErrorAction SilentlyContinue |
-             Sort-Object LastWriteTime -Descending)
+             Sort-Object @{ Expression = { [regex]::Match($_.Name, '\d{8}_\d{6}').Value }; Descending = $true },
+                         @{ Expression = { [int][regex]::Match($_.Name, '\d{8}_\d{6}_(\d+)\.json$').Groups[1].Value }; Descending = $true })
 }
 
 function Get-LatestRunJournal {
@@ -164,9 +169,11 @@ function Format-JournalEntry {
         'AdAttribute'     { "Attribute $($d.Attribute) of $($d.Dn)" }
         'AdObjectCreated' { "Created $($d.ObjectClass) $($d.Dn)" }
         'AdAcl'           { "ACL of $($d.Dn)" }
+        'GroupMemberAdded' { "Member $($d.Member) added to $($d.Group)" }
         'GroupMember'     { "Member $($d.Member) of $($d.Group)" }
         'GpoImport'       { "GPO $($d.GpoName)" }
         'GpoLink'         { "Link $($d.GpoName) -> $($d.Target)" }
+        'GpoLinkOrder'    { "Link order of $($d.GpoName) on $($d.Target)" }
         'Pso'             { "PSO $($d.Name)" }
         'PsoSubject'      { "PSO $($d.Pso) subject $($d.Subject)" }
         'SiloMember'      { "Silo assignment of $($d.Sam)" }
@@ -245,8 +252,18 @@ function Invoke-JournalUndo {
         }
 
         'GroupMember' {
-            Add-ADGroupMember -Identity $d.Group -Members $d.Member -ErrorAction Stop
+            if ($d.Member -like '*,CN=ForeignSecurityPrincipals,*') {
+                # Add-ADGroupMember cannot resolve foreign security principals
+                Set-ADObject -Identity $d.Group -Add @{ member = [string]$d.Member } -ErrorAction Stop
+            } else {
+                Add-ADGroupMember -Identity $d.Group -Members $d.Member -ErrorAction Stop
+            }
             return 'member re-added'
+        }
+
+        'GroupMemberAdded' {
+            Remove-ADGroupMember -Identity $d.Group -Members $d.Member -Confirm:$false -ErrorAction Stop
+            return 'member removed'
         }
 
         'AccountNotDelegated' {
@@ -269,6 +286,11 @@ function Invoke-JournalUndo {
         'GpoLink' {
             Remove-GPLink -Name $d.GpoName -Target $d.Target -Domain $d.Domain -ErrorAction Stop | Out-Null
             return 'link removed'
+        }
+
+        'GpoLinkOrder' {
+            Set-GPLink -Name $d.GpoName -Target $d.Target -Domain $d.Domain -Order ([int]$d.OldOrder) -ErrorAction Stop | Out-Null
+            return "link order restored to $($d.OldOrder)"
         }
 
         'Pso' {

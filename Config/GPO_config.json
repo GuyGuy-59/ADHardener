@@ -1,5 +1,6 @@
 {
     "_comment": "TierMappings supports two formats: granular (subOUs object) and legacy (flat gpos array). The script auto-detects which is in use. The granular format below targets each sub-OU with the GPOs that are functionally relevant to its content.",
+    "OptionalGpos": [],
     "GPOs": {
         "Common": {
             "description": "Common GPOs for all functional levels",
@@ -42,6 +43,7 @@
                 "SMB-Server-Signing-Enabled",
                 "SMBv1-Disabled",
                 "SMBv3.1.1-Enforced",
+                "Spooler-Disabled",
                 "SSDP-Disabled",
                 "TLS-Hardened",
                 "UAC-Hardened",
@@ -72,8 +74,68 @@
             ]
         }
     },
+    "DomainControllers": {
+        "_note": "Linked to the Domain Controllers OU with a higher precedence than the Default Domain Controllers Policy. GPOs listed in disabledGpos are linked DISABLED: enable the link once validated (NTLM-Disabled denies NTLM in the whole domain; VBS-Enabled turns on Credential Guard, not recommended on DCs; CIS reserves the RPC-Hardened settings to member servers; SMBv3.1.1-Enforced cuts older clients off SYSVOL).",
+        "gpos": [
+            "Bloodhound-Mitigation",
+            "Firewall-Hardened",
+            "IPv6-Disabled",
+            "Kerberos-AES-Enabled",
+            "Kerberos-Armoring-Enabled",
+            "LDAP-CBT-Enabled",
+            "LDAP-Client-Signing-Required",
+            "LDAP-Server-Signing-Required",
+            "LLMNR-Disabled",
+            "Logs-Advanced-Server-Enabled",
+            "LSA-Hardened",
+            "mDNS-Disabled",
+            "MSCache-Disabled",
+            "MSCache-NLIterationCount-Hardened",
+            "NTLM-Audit-Enabled",
+            "NTLM-Disabled",
+            "NTLM1-LM-Disabled",
+            "NTLMv2-128bits-Required",
+            "Powershell-Hardened",
+            "PowerShellv2-Disabled",
+            "RDP-hijacking-Mitigation",
+            "RDP-Secure-Connection-Enabled",
+            "Remote-Credential-Guard-Enabled",
+            "RPC-Hardened",
+            "Secure-NetLogon",
+            "SMB-Client-Signing-Enabled",
+            "SMB-Server-Signing-Enabled",
+            "SMBv1-Disabled",
+            "SMBv3.1.1-Enforced",
+            "SSDP-Disabled",
+            "TLS-Hardened",
+            "UAC-Hardened",
+            "UNC-Paths-Hardened",
+            "VBS-Enabled",
+            "Wdigest-Disabled",
+            "WebProxyAutoDiscovery-Disabled",
+            "WinRM-Client-Hardened",
+            "WinRM-Server-Hardened",
+            "WPAD-Computer-Disabled",
+            "Spooler-Disabled"
+        ],
+        "gposLevel2016": [
+            "LMHASH-Disabled",
+            "NBT-NS-Disabled"
+        ],
+        "gposLevel2025": [
+            "NBT-NS-New-Disabled",
+            "SMB-Client-Encrypt-Required",
+            "SMB-NTLM-Disabled"
+        ],
+        "disabledGpos": [
+            "NTLM-Disabled",
+            "RPC-Hardened",
+            "SMBv3.1.1-Enforced",
+            "VBS-Enabled"
+        ]
+    },
     "_categories": {
-        "_comment": "Reference catalog mapping each GPO to the OU type it targets. Drives TierMappings below. Level-conditional categories (Level2016/Level2025) are imported conditionally but must be linked manually or via a future FL-aware linking pass.",
+        "_comment": "Reference catalog mapping each GPO to the OU type it targets. Drives TierMappings below. Level-conditional categories (Level2016/Level2025) are imported and linked (gposLevel2016 / gposLevel2025) according to the forest functional level.",
         "ComputerBase": [
             "Bloodhound-Mitigation",
             "IPv6-Disabled",
@@ -175,6 +237,7 @@
                         "SMB-Client-Signing-Enabled",
                         "SMB-Server-Signing-Enabled",
                         "SMBv1-Disabled",
+                        "SMBv3.1.1-Enforced",
                         "SSDP-Disabled",
                         "TLS-Hardened",
                         "UAC-Hardened",
@@ -185,6 +248,15 @@
                         "WinRM-Client-Hardened",
                         "WinRM-Server-Hardened",
                         "WPAD-Computer-Disabled"
+                    ],
+                    "gposLevel2016": [
+                        "LMHASH-Disabled",
+                        "NBT-NS-Disabled"
+                    ],
+                    "gposLevel2025": [
+                        "NBT-NS-New-Disabled",
+                        "SMB-Client-Encrypt-Required",
+                        "SMB-NTLM-Disabled"
                     ]
                 },
                 "PAW": {
@@ -222,6 +294,7 @@
                         "SMB-Client-Signing-Enabled",
                         "SMB-Server-Signing-Enabled",
                         "SMBv1-Disabled",
+                        "SMBv3.1.1-Enforced",
                         "SSDP-Disabled",
                         "TLS-Hardened",
                         "UAC-Hardened",
@@ -231,6 +304,15 @@
                         "WebProxyAutoDiscovery-Disabled",
                         "WinRM-Client-Hardened",
                         "WPAD-Computer-Disabled"
+                    ],
+                    "gposLevel2016": [
+                        "LMHASH-Disabled",
+                        "NBT-NS-Disabled"
+                    ],
+                    "gposLevel2025": [
+                        "NBT-NS-New-Disabled",
+                        "SMB-Client-Encrypt-Required",
+                        "SMB-NTLM-Disabled"
                     ]
                 },
                 "Admins": {
@@ -276,6 +358,7 @@
                         "SMB-Client-Signing-Enabled",
                         "SMB-Server-Signing-Enabled",
                         "SMBv1-Disabled",
+                        "SMBv3.1.1-Enforced",
                         "SSDP-Disabled",
                         "TLS-Hardened",
                         "UAC-Hardened",
@@ -286,6 +369,15 @@
                         "WinRM-Client-Hardened",
                         "WinRM-Server-Hardened",
                         "WPAD-Computer-Disabled"
+                    ],
+                    "gposLevel2016": [
+                        "LMHASH-Disabled",
+                        "NBT-NS-Disabled"
+                    ],
+                    "gposLevel2025": [
+                        "NBT-NS-New-Disabled",
+                        "SMB-Client-Encrypt-Required",
+                        "SMB-NTLM-Disabled"
                     ]
                 },
                 "Admins": {
@@ -337,6 +429,7 @@
                         "SMB-Client-Signing-Enabled",
                         "SMB-Server-Signing-Enabled",
                         "SMBv1-Disabled",
+                        "SMBv3.1.1-Enforced",
                         "SSDP-Disabled",
                         "TLS-Hardened",
                         "UAC-Hardened",
@@ -346,6 +439,15 @@
                         "WebProxyAutoDiscovery-Disabled",
                         "WinRM-Client-Hardened",
                         "WPAD-Computer-Disabled"
+                    ],
+                    "gposLevel2016": [
+                        "LMHASH-Disabled",
+                        "NBT-NS-Disabled"
+                    ],
+                    "gposLevel2025": [
+                        "NBT-NS-New-Disabled",
+                        "SMB-Client-Encrypt-Required",
+                        "SMB-NTLM-Disabled"
                     ]
                 },
                 "Users": {
@@ -372,7 +474,7 @@
             "description": "Tier 1 Legacy (Legacy Administrative Servers)",
             "subOUs": {
                 "Servers": {
-                    "_note": "Legacy servers: ComputerBase (VBS-Enabled excluded for compatibility) + ServersOnly.",
+                    "_note": "Legacy servers: ComputerBase (VBS-Enabled and SMBv3.1.1-Enforced excluded for compatibility) + ServersOnly.",
                     "gpos": [
                         "Bloodhound-Mitigation",
                         "Firewall-Hardened",
@@ -409,6 +511,15 @@
                         "WinRM-Client-Hardened",
                         "WinRM-Server-Hardened",
                         "WPAD-Computer-Disabled"
+                    ],
+                    "gposLevel2016": [
+                        "LMHASH-Disabled",
+                        "NBT-NS-Disabled"
+                    ],
+                    "gposLevel2025": [
+                        "NBT-NS-New-Disabled",
+                        "SMB-Client-Encrypt-Required",
+                        "SMB-NTLM-Disabled"
                     ]
                 },
                 "Admins": {

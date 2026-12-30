@@ -26,6 +26,20 @@ function Test-PSVersion {
     return $true
 }
 
+function ConvertTo-FunctionalLevel {
+    <#
+    .SYNOPSIS Turn a forest / domain mode name into a comparable number.
+    .DESCRIPTION  Windows2016Forest -> 2016, Windows2012R2Domain -> 2012.5, Windows2008R2Forest -> 2008.5
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)] [string]$Mode)
+
+    if ($Mode -notmatch '^Windows(\d{4})(R2)?') { throw "Unsupported functional level format: $Mode" }
+    $level = [double]$matches[1]
+    if ($matches[2]) { $level += 0.5 }
+    return $level
+}
+
 function Test-RequiredModule {
     [CmdletBinding()]
     param(
@@ -88,15 +102,13 @@ function Test-AdminPrivileges {
         Write-Log "  [OK] Running as local Administrator" -Level SUCCESS
 
         if ($TargetDomain) {
-            # Check Domain Admins membership (best-effort: warn if not in DA)
-            $userName = $currentUser.Name.Split('\')[-1]
+            # Domain Admins is matched by SID (RID 512): the group name is localized
             try {
-                $daGroup = Get-ADGroupMember -Identity 'Domain Admins' -Recursive -Server $TargetDomain -ErrorAction Stop |
-                           Where-Object { $_.SamAccountName -eq $userName }
-                if (-not $daGroup) {
-                    Write-Log "  [!] Current user is not a member of Domain Admins (some operations may fail)" -Level WARN
-                } else {
+                $daSid = "$((Get-ADDomain -Identity $TargetDomain -ErrorAction Stop).DomainSID)-512"
+                if (@($currentUser.Groups | ForEach-Object { $_.Value }) -contains $daSid) {
                     Write-Log "  [OK] Domain Admin membership confirmed" -Level SUCCESS
+                } else {
+                    Write-Log "  [!] Current user is not a member of Domain Admins (some operations may fail)" -Level WARN
                 }
             } catch {
                 Write-Log "  [!] Could not verify Domain Admin membership: $($_.Exception.Message)" -Level WARN
@@ -251,6 +263,6 @@ function Invoke-PreflightChecks {
 }
 
 Export-ModuleMember -Function `
-    Test-PSVersion, Test-RequiredModule, Test-AdminPrivileges, `
+    Test-PSVersion, ConvertTo-FunctionalLevel, Test-RequiredModule, Test-AdminPrivileges, `
     Test-DomainConnectivity, Test-Configuration, Test-GPOBackups, `
     Invoke-PreflightChecks

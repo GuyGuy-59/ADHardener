@@ -16,13 +16,18 @@ BeforeAll {
         throw "ADHardening module not found at: $script:ModulePath"
     }
 
-    # Stub the AD cmdlets used by Remove-PrivilegedGroupMember so we can test offline
-    function Get-ADGroup { param($Identity, [switch]$ErrorAction)
-        return [PSCustomObject]@{ Name = $Identity; SamAccountName = $Identity }
+    # Global stubs: they must be visible from the module scope and take precedence over real cmdlets
+    function global:Write-Log { param($Message, $Level, $Color) }
+    function global:Get-ADGroup { param($Identity, $ErrorAction)
+        [PSCustomObject]@{ Name = $Identity; DistinguishedName = "CN=$Identity" }
     }
-    function Remove-ADGroupMember { param($Identity, $Members, [switch]$Confirm, $ErrorAction)
-        # Track invocations for assertions
-        $script:LastRemove = @{ Group = $Identity; Member = $Members }
+    function global:Get-ADObject { param($Filter, $Properties, $ErrorAction)
+        $name = [regex]::Match($Filter, "'(.*)'").Groups[1].Value
+        $sid = if ($name -in 'Administrator', 'Administrateur') { 'S-1-5-21-1-2-3-500' } else { 'S-1-5-21-1-2-3-1105' }
+        [PSCustomObject]@{ DistinguishedName = "CN=$name"; objectSid = $sid }
+    }
+    function global:Remove-ADGroupMember { param($Identity, $Members, [switch]$Confirm, $ErrorAction)
+        $global:LastRemove = @{ Group = $Identity; Member = $Members }
     }
 
     Import-Module $script:ModulePath -Force
@@ -30,13 +35,15 @@ BeforeAll {
 
 AfterAll {
     Remove-Module ADHardening -Force -ErrorAction SilentlyContinue
+    Remove-Item function:global:Write-Log, function:global:Get-ADGroup, function:global:Get-ADObject, function:global:Remove-ADGroupMember -ErrorAction SilentlyContinue
+    Remove-Variable -Name LastRemove -Scope Global -ErrorAction SilentlyContinue
 }
 
 Describe 'Module exports' {
     It 'exports the expected functions' {
         $expected = @(
             'Set-TierOUDelegation',
-            'Backup-OUSecurityDescriptor',
+            'Get-DirectoryServiceDn',
             'New-Tier0AuthenticationPolicySilo',
             'Add-Tier0SiloMember',
             'Lock-PreWindows2000Group',
@@ -53,28 +60,34 @@ Describe 'Module exports' {
 
 Describe 'Remove-PrivilegedGroupMember safety guard' {
     BeforeEach {
-        $script:LastRemove = $null
+        $global:LastRemove = $null
     }
 
     It 'refuses to remove Administrator by default' {
         Remove-PrivilegedGroupMember -GroupName 'Domain Admins' `
             -MemberSamAccountName 'Administrator' -Confirm:$false 6>$null
-        $script:LastRemove | Should -BeNullOrEmpty
+        $global:LastRemove | Should -BeNullOrEmpty
+    }
+
+    It 'refuses the built-in account whatever its localized name (RID 500)' {
+        Remove-PrivilegedGroupMember -GroupName 'Admins du domaine' `
+            -MemberSamAccountName 'Administrateur' -Confirm:$false 6>$null
+        $global:LastRemove | Should -BeNullOrEmpty
     }
 
     It 'allows Administrator removal when -AllowAdministratorRemoval is set' {
         Remove-PrivilegedGroupMember -GroupName 'Domain Admins' `
             -MemberSamAccountName 'Administrator' `
             -AllowAdministratorRemoval -Confirm:$false 6>$null
-        $script:LastRemove | Should -Not -BeNullOrEmpty
-        $script:LastRemove.Member | Should -Be 'Administrator'
+        $global:LastRemove | Should -Not -BeNullOrEmpty
+        $global:LastRemove.Member | Should -Be 'Administrator'
     }
 
     It 'allows non-Administrator removal' {
         Remove-PrivilegedGroupMember -GroupName 'Domain Admins' `
             -MemberSamAccountName 'jdoe' -Confirm:$false 6>$null
-        $script:LastRemove | Should -Not -BeNullOrEmpty
-        $script:LastRemove.Member | Should -Be 'jdoe'
+        $global:LastRemove | Should -Not -BeNullOrEmpty
+        $global:LastRemove.Member | Should -Be 'jdoe'
     }
 }
 
@@ -101,9 +114,9 @@ Describe 'New-Tier0AuthenticationPolicySilo parameters' {
         $params['SiloConfigPath'].Attributes.Mandatory | Should -Contain $true
     }
 
-    It 'function body contains SDDL conditions on UserAllowedToAuthenticateTo and ComputerAllowedToAuthenticateTo' {
+    It 'function body contains SDDL conditions on UserAllowedToAuthenticateFrom and ComputerAllowedToAuthenticateTo' {
         $body = (Get-Command New-Tier0AuthenticationPolicySilo).Definition
-        $body | Should -Match 'UserAllowedToAuthenticateTo'
+        $body | Should -Match 'UserAllowedToAuthenticateFrom'
         $body | Should -Match 'ComputerAllowedToAuthenticateTo'
         $body | Should -Match '@USER\.ad://ext/AuthenticationSilo'
         $body | Should -Match '@USER\.ad://ext/AuthenticationSilo'
@@ -137,6 +150,11 @@ Describe 'Silo_config.json shape' {
     It 'has Mode set to Audit or Enforce' {
         $cfg = Get-Content -Raw $script:SiloConfigPath | ConvertFrom-Json
         $cfg.Mode | Should -BeIn @('Audit', 'Enforce')
+    }
+
+    It 'has a TGT lifetime accepted by New-ADAuthenticationPolicy (45 minutes minimum)' {
+        $cfg = Get-Content -Raw $script:SiloConfigPath | ConvertFrom-Json
+        $cfg.TGTLifetimeMinutes | Should -BeGreaterOrEqual 45
     }
 
     It 'has Users / Computers / Services sub-arrays under Members' {

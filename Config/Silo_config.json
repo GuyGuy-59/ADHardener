@@ -4,7 +4,7 @@
     "PolicyName": "Tier0-AuthPolicy",
     "SiloName": "Tier0-Silo",
     "Mode": "Audit",
-    "TGTLifetimeMinutes": 40,
+    "TGTLifetimeMinutes": 45,
 
     "Members": {
         "_comment": "All entries are SamAccountName. Computer accounts must end with '$'. Sections are grouped for readability only; resolution is done by SamAccountName regardless of the section.",

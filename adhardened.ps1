@@ -7,8 +7,11 @@
       1. Loads core and custom PowerShell modules
       2. Initializes file logging
       3. Runs preflight checks (modules, privileges, connectivity, config)
-      4. Captures an AD state baseline for rollback
+      4. Opens the rollback journal
       5. Executes enabled functions from the configuration
+
+    Exit codes: 0 = success, 1 = aborted (preflight, configuration or fatal error),
+    2 = finished but at least one operation failed (see the log).
 
 .PARAMETER ConfigPath
     Path to Global_config.json. Default: .\Config\Global_config.json
@@ -20,8 +23,8 @@
     Minimum log level written to file and console (DEBUG/INFO/WARN/ERROR). Default: INFO.
 
 .PARAMETER DryRun
-    Show what would be done without applying any change. Implies preflight + state backup,
-    but skips the actual function execution. Use this on the first run.
+    List the enabled functions without running them (preflight only). For a preview of each
+    change, use -WhatIf.
 
 .PARAMETER SkipPreflight
     Skip preflight checks. NOT RECOMMENDED. For automation scenarios where checks are external.
@@ -38,24 +41,21 @@
 .PARAMETER PsoConfigPath
     Path to PSO_config.json. Default: .\Config\PSO_config.json
 
-.PARAMETER LegacyStateBackup
-    Also capture the former state_backup_*.json baseline (superseded by the rollback journal).
-
 .EXAMPLE
     .\adhardened.ps1 -ReportOnly
     Produce the hardening report and score without any modification.
 
 .EXAMPLE
-    .\sec_ad.ps1 -DryRun
+    .\adhardened.ps1 -DryRun
     Validate environment and show planned changes without modifying AD.
 
 .EXAMPLE
-    .\adhardened.ps1-LogLevel DEBUG
+    .\adhardened.ps1 -LogLevel DEBUG
     Run with verbose logging.
 
 .EXAMPLE
     .\adhardened.ps1 -WhatIf
-    Standard PowerShell WhatIf semantics for cmdlets that support it.
+    Preview every change without applying it.
 
 .NOTES
     Run as Domain Administrator. Always test in a lab before production.
@@ -73,8 +73,7 @@ param(
     [Parameter()] [switch]$DryRun,
     [Parameter()] [switch]$SkipPreflight,
     [Parameter()] [switch]$SkipBackup,
-    [Parameter()] [switch]$ReportOnly,
-    [Parameter()] [switch]$LegacyStateBackup
+    [Parameter()] [switch]$ReportOnly
 )
 
 
@@ -150,14 +149,8 @@ function Test-FunctionalLevel {
         $domain = Get-ADDomain -Identity $TargetDomain
         Write-Log "Forest Functional Level: $($forest.ForestMode)" -Level INFO
         Write-Log "Domain Functional Level: $($domain.DomainMode)" -Level INFO
-        $forestLevel = switch -regex ($forest.ForestMode) {
-            '(\d+)Forest' { [int]$matches[1] }
-            default       { throw "Unsupported forest functional level format: $_" }
-        }
-        $domainLevel = switch -regex ($domain.DomainMode) {
-            '(\d+)Domain' { [int]$matches[1] }
-            default       { throw "Unsupported domain functional level format: $_" }
-        }
+        $forestLevel = ConvertTo-FunctionalLevel -Mode "$($forest.ForestMode)"
+        $domainLevel = ConvertTo-FunctionalLevel -Mode "$($domain.DomainMode)"
         return @{ ForestLevel = $forestLevel; DomainLevel = $domainLevel }
     } catch {
         Write-Log "Failed to check functional levels: $_" -Level ERROR
@@ -171,6 +164,7 @@ function Invoke-Functions {
         [System.Collections.Specialized.OrderedDictionary]$FunctionMappings,
         [switch]$DryRun
     )
+    $failedSteps = @()
     Write-Log "`n=== Main Execution ===" -Level INFO -Color Cyan
 
     $initializeADStructure = $script:Config.Functions.InitializeADStructure
@@ -192,14 +186,21 @@ function Invoke-Functions {
         }
 
         Write-Log "-> Executing $key..." -Level INFO -Color Yellow
+        $errorsBefore = Get-LogErrorCount
         try {
-            $FunctionMappings[$key].Invoke()
-            Write-Log "[OK] $key completed" -Level SUCCESS
+            & $FunctionMappings[$key] | Out-Host   # keep step output out of the returned list
+            if ((Get-LogErrorCount) -gt $errorsBefore) {
+                $failedSteps += $key
+                Write-Log "[!] $key completed with errors" -Level WARN
+            } else {
+                Write-Log "[OK] $key completed" -Level SUCCESS
+            }
         } catch {
             Write-Log "Execution failed for ${key}: $($_.Exception.Message)" -Level ERROR
             throw
         }
     }
+    return $failedSteps
 }
 
 
@@ -208,10 +209,11 @@ $customModules = @(
     'Logging.psm1',
     'Journal.psm1',
     'Validation.psm1',
-    'StateManagement.psm1',
     'GPO.psm1',
     'ADStructure.psm1',
     'ADHardening.psm1',
+    'RiskAudit.psm1',
+    'ADCSAudit.psm1',
     'Reporting.psm1'
 )
 
@@ -285,34 +287,30 @@ if ($ReportOnly) {
 # 6. Rollback journal (one JSON file per run, replayed in reverse by restore.ps1)
 $journalOpen   = $false
 $activeJournal = $null
-if (-not $SkipBackup -and -not $DryRun) {
+if (-not $SkipBackup -and -not $DryRun -and -not $WhatIfPreference) {
     $activeJournal = Start-RunJournal -JournalDirectory $journalDir `
         -TargetDomain $script:Config.TargetDomain -RootDN $script:Config.RootDN
     $journalOpen = $true
 } elseif ($SkipBackup) {
     Write-Log "[!] Rollback journal skipped: this run cannot be restored" -Level WARN
 }
-if ($LegacyStateBackup -and -not $SkipBackup) {
-    New-StateBackup `
-        -BackupDirectory $backupDir `
-        -RootDN $script:Config.RootDN `
-        -TargetDomain $script:Config.TargetDomain `
-        -TierNames $script:Config.TierNames `
-        -AdmName $script:Config.AdmName | Out-Null
-}
+
+# -WhatIf / -Confirm of this script are NOT inherited by module functions: pass them explicitly
+$common = @{ WhatIf = [bool]$WhatIfPreference }
+if ($PSBoundParameters.ContainsKey('Confirm')) { $common.Confirm = $PSBoundParameters['Confirm'] }
 
 # 7. Function mappings
 $functionMappings = [ordered]@{
-    'InitializeADStructure'                 = { Initialize-ADStructure -RootDN $script:Config.RootDN -AdmName $script:Config.AdmName -TierNames $script:Config.TierNames -SubOUs $script:Config.SubOUs -Tier0and1SubOUs $script:Config.Tier0and1SubOUs -DisabledOU $script:Config.DisabledOU }
-    'ImportSecurityHardeningGPOs'           = { Import-SecurityHardeningGPOs -BackupPath $gpoBackupPath -TargetDomain $script:Config.TargetDomain -FunctionalLevels $functionalLevels -gpoConfigPath $GpoConfigPath }
-    'ApplyGPOsToTiers'                      = { Set-GPOsToTiers -TargetDomain $script:Config.TargetDomain -RootDN $script:Config.RootDN -TierNames $script:Config.TierNames -gpoConfigPath $GpoConfigPath }
-    'SetADSIUnauthenticatedBind'            = { Set-ADSIUnauthenticatedBind -TargetDomain $script:Config.TargetDomain }
-    'SetDsHeuristicsLDAPSecurity'           = { Set-DsHeuristicsLDAPSecurity -TargetDomain $script:Config.TargetDomain }
-    'SetmsDSMachineAccountQuota'            = { Set-msDSMachineAccountQuota -TargetDomain $script:Config.TargetDomain }
-    'SetmsDSSupportedEncryptionTypes-krbtgt'= { Set-KerberosEncryptionTypes }
-    'EnableRecycleBin'                      = { Enable-RecycleBin -TargetDomain $script:Config.TargetDomain -FunctionalLevels $functionalLevels }
-    'EnableLAPS'                            = { Enable-LAPS -TargetDomain $script:Config.TargetDomain }
-    'EnableBitlocker'                       = { Enable-BitLocker }
+    'InitializeADStructure'                 = { Initialize-ADStructure -RootDN $script:Config.RootDN -AdmName $script:Config.AdmName -TierNames $script:Config.TierNames -SubOUs $script:Config.SubOUs -Tier0and1SubOUs $script:Config.Tier0and1SubOUs -DisabledOU $script:Config.DisabledOU @common }
+    'ImportSecurityHardeningGPOs'           = { Import-SecurityHardeningGPOs -BackupPath $gpoBackupPath -TargetDomain $script:Config.TargetDomain -FunctionalLevels $functionalLevels -gpoConfigPath $GpoConfigPath @common }
+    'ApplyGPOsToTiers'                      = { Set-GPOsToTiers -TargetDomain $script:Config.TargetDomain -RootDN $script:Config.RootDN -TierNames $script:Config.TierNames -gpoConfigPath $GpoConfigPath -FunctionalLevels $functionalLevels @common }
+    'SetADSIUnauthenticatedBind'            = { Set-ADSIUnauthenticatedBind -TargetDomain $script:Config.TargetDomain @common }
+    'SetDsHeuristicsLDAPSecurity'           = { Set-DsHeuristicsLDAPSecurity -TargetDomain $script:Config.TargetDomain @common }
+    'SetmsDSMachineAccountQuota'            = { Set-msDSMachineAccountQuota -TargetDomain $script:Config.TargetDomain @common }
+    'SetmsDSSupportedEncryptionTypes-krbtgt'= { Set-KerberosEncryptionTypes @common }
+    'EnableRecycleBin'                      = { Enable-RecycleBin -TargetDomain $script:Config.TargetDomain -FunctionalLevels $functionalLevels @common }
+    'EnableLAPS'                            = { Enable-LAPS -TargetDomain $script:Config.TargetDomain @common }
+    'EnableBitlocker'                       = { Install-BitLockerTools @common }
     'SetTierOUDelegation'                   = {
         $tierAdminMap = @{
             'Tier0'        = 'Tier0_Admins'
@@ -330,62 +328,44 @@ $functionMappings = [ordered]@{
                 -TierName $tier `
                 -RootDN $script:Config.RootDN `
                 -AdminGroupName $self `
-                -OtherTierAdminGroups $others
+                -OtherTierAdminGroups $others @common
         }
     }
-    'SetFineGrainedPasswordPolicies'        = { Set-FineGrainedPasswordPolicies -PsoConfigPath $PsoConfigPath -FunctionalLevels $functionalLevels }
+    'SetFineGrainedPasswordPolicies'        = { Set-FineGrainedPasswordPolicies -PsoConfigPath $PsoConfigPath -FunctionalLevels $functionalLevels @common }
     'NewTier0AuthenticationPolicySilo'      = {
         $siloConfigPath = Join-Path $scriptPath 'Config\Silo_config.json'
         New-Tier0AuthenticationPolicySilo `
             -FunctionalLevels $functionalLevels `
-            -SiloConfigPath $siloConfigPath
+            -SiloConfigPath $siloConfigPath @common
     }
-    'LockPreWindows2000Group'               = { Lock-PreWindows2000Group }
+    'LockPreWindows2000Group'               = { Lock-PreWindows2000Group @common }
     'GetPrivilegedGroupAudit'               = {
         $reportFile = Join-Path $logDir "privileged_audit_$(Get-Date -Format 'yyyyMMdd_HHmmss').json"
         Get-PrivilegedGroupAudit -ReportPath $reportFile | Out-Null
     }
-    'SetTier0AccountSensitive'              = { Set-Tier0AccountSensitive -RootDN $script:Config.RootDN }
-    'CompareStateBackup'                    = {
-        # The journal of the current run is already open and empty: look at the previous one
-        $latestJournal = Get-RunJournalFiles -JournalDirectory $journalDir |
-                         Where-Object { $_.FullName -ne $activeJournal } | Select-Object -First 1
-        if ($latestJournal) { Show-RunJournal -JournalFile $latestJournal.FullName; return }
-        $latest = Get-LatestStateBackup -BackupDirectory $backupDir
-        if (-not $latest) { Write-Log "No state backup found in: $backupDir" -Level WARN; return }
-        $diff = Compare-StateBackup -BackupFile $latest.FullName
-        Write-Log "Backup : $($diff.Timestamp)  ($($latest.Name))" -Level INFO
-        Write-Log "Domain attributes to restore : $($diff.DomainAttrs.Count)" -Level INFO
-        Write-Log "OUs to delete                : $($diff.OUsToDelete.Count)" -Level INFO
-        Write-Log "Groups to delete             : $($diff.GroupsToDelete.Count)" -Level INFO
-        Write-Log "GPO links to remove          : $($diff.LinksToRemove.Count)" -Level INFO
-        Write-Log "GPO links to re-add          : $($diff.LinksToReadd.Count)" -Level INFO
-        foreach ($n in $diff.Notes) { Write-Log "Note: $n" -Level WARN }
-    }
-    'RestoreStateBackup'                    = {
-        # The journal of the current run is already open and empty: look at the previous one
-        $latestJournal = Get-RunJournalFiles -JournalDirectory $journalDir |
-                         Where-Object { $_.FullName -ne $activeJournal } | Select-Object -First 1
-        if ($latestJournal) {
-            Write-Log "[!] Restoring from rollback journal: $($latestJournal.Name)" -Level WARN
-            Restore-RunJournal -JournalFile $latestJournal.FullName -Confirm:$false | Out-Null
-            return
-        }
-        $latest = Get-LatestStateBackup -BackupDirectory $backupDir
-        if (-not $latest) { throw "No state backup found in: $backupDir. Run a deployment first." }
-        Write-Log "[!] Restoring AD state from: $($latest.Name)" -Level WARN
-        Restore-StateBackup -BackupFile $latest.FullName -All -Confirm:$false
-    }
+    'SetTier0AccountSensitive'              = { Set-Tier0AccountSensitive -RootDN $script:Config.RootDN @common }
+    'AddTier0ToProtectedUsers'              = { Add-Tier0ProtectedUsers -RootDN $script:Config.RootDN -BreakGlassAccounts @($script:Config.BreakGlassAccounts | Where-Object { $_ }) -FunctionalLevels $functionalLevels @common }
 }
 
 # 8. Execute
 try {
-    Invoke-Functions -FunctionMappings $functionMappings -DryRun:$DryRun
-    if ($journalOpen) { Stop-RunJournal -Status Completed }
+    $failedSteps = @(Invoke-Functions -FunctionMappings $functionMappings -DryRun:$DryRun)
 } catch {
     if ($journalOpen) { Stop-RunJournal -Status Failed }
     throw
 }
 
+# 9. Outcome
+$errorCount = Get-LogErrorCount
+if ($journalOpen) { Stop-RunJournal -Status $(if ($errorCount) { 'CompletedWithErrors' } else { 'Completed' }) }
+
+if ($errorCount) {
+    Write-Log "`n=== Sec_AD finished with $errorCount error(s) ===" -Level WARN
+    if ($failedSteps) { Write-Log "Steps with errors: $($failedSteps -join ', ')" -Level WARN }
+    Write-Log "Log file: $(Get-LogFilePath)" -Level INFO
+    exit 2
+}
+
 Write-Log "`n=== Sec_AD execution finished ===" -Level SUCCESS -Color Cyan
 Write-Log "Log file: $(Get-LogFilePath)" -Level INFO
+exit 0

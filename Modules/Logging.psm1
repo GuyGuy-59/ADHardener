@@ -10,6 +10,7 @@
 
 $script:LogFilePath = $null
 $script:LogLevel    = 'INFO'
+$script:ErrorCount  = 0    # every ERROR message of the run, used for the final status and exit code
 
 $script:LevelOrder = @{
     DEBUG   = 0
@@ -51,6 +52,7 @@ function Initialize-Logging {
     $timestamp           = Get-Date -Format 'yyyyMMdd_HHmmss'
     $script:LogFilePath  = Join-Path $LogDirectory "${Prefix}_${timestamp}.log"
     $script:LogLevel     = $Level
+    $script:ErrorCount   = 0
 
     $header = @(
         "========================================================================",
@@ -90,6 +92,8 @@ function Write-Log {
         [ConsoleColor]$Color
     )
 
+    if ($Level -eq 'ERROR') { $script:ErrorCount++ }
+
     # Filter by configured level
     $minOrder     = $script:LevelOrder[$script:LogLevel]
     $messageOrder = $script:LevelOrder[$Level]
@@ -118,4 +122,9 @@ function Get-LogFilePath {
     return $script:LogFilePath
 }
 
-Export-ModuleMember -Function Initialize-Logging, Write-Log, Get-LogFilePath
+function Get-LogErrorCount {
+    <# Number of ERROR messages logged since Initialize-Logging. #>
+    return $script:ErrorCount
+}
+
+Export-ModuleMember -Function Initialize-Logging, Write-Log, Get-LogFilePath, Get-LogErrorCount

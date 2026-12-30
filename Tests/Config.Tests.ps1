@@ -120,7 +120,8 @@ Describe 'GPO backup folders match catalog' {
                 } catch { }
             }
         }
-        $missing = $script:catalog | Where-Object { $_ -notin $foundGpos }
+        # OptionalGpos: listed in the catalog but provided by the administrator (no backup shipped)
+        $missing = $script:catalog | Where-Object { $_ -notin $foundGpos -and $_ -notin $script:gcfg.OptionalGpos }
         $missing | Should -BeNullOrEmpty -Because "Every configured GPO must have a backup: missing => $($missing -join ', ')"
     }
 
@@ -137,5 +138,18 @@ Describe 'GPO backup folders match catalog' {
         $raw = Get-Content -Path (Join-Path $script:gpoDir 'manifest.xml') -Raw
         { [xml]$raw } | Should -Not -Throw
         $raw | Should -Not -Match '^<\?xml'
+    }
+}
+
+Describe 'Domain Controllers and level mappings reference the catalog' {
+    It 'only uses known GPOs' {
+        $g = Get-Content -Path (Join-Path $PSScriptRoot '..\Config\GPO_config.json') -Raw | ConvertFrom-Json
+        $entries = @($g.DomainControllers) + @($g.TierMappings.PSObject.Properties | ForEach-Object { $_.Value.subOUs.PSObject.Properties.Value })
+        foreach ($e in $entries) {
+            foreach ($n in @($e.gpos)) { @($g.GPOs.Common.gpos) | Should -Contain $n }
+            foreach ($n in @($e.gposLevel2016 | Where-Object { $_ })) { @($g.GPOs.Level2016.gpos) | Should -Contain $n }
+            foreach ($n in @($e.gposLevel2025 | Where-Object { $_ })) { @($g.GPOs.Level2025.gpos) | Should -Contain $n }
+        }
+        foreach ($n in $g.DomainControllers.disabledGpos) { @($g.DomainControllers.gpos) | Should -Contain $n }
     }
 }

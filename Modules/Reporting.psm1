@@ -123,6 +123,18 @@ function Get-HardeningScore {
 
 # Evaluation --------------------------------------------------------------------------------
 
+function Test-OUExists {
+    <# Get-ADOrganizationalUnit -Identity throws on a missing OU even with SilentlyContinue. #>
+    param([Parameter(Mandatory)] [string]$DistinguishedName)
+    try {
+        Get-ADOrganizationalUnit -Identity $DistinguishedName -ErrorAction Stop | Out-Null
+        return $true
+    } catch {
+        if ($_.Exception.GetType().Name -eq 'ADIdentityNotFoundException') { return $false }
+        throw
+    }
+}
+
 function Get-HardeningReport {
     <#
     .SYNOPSIS Evaluate the current hardening level of the domain (read-only).
@@ -144,7 +156,6 @@ function Get-HardeningReport {
     $domain     = $Config.TargetDomain
     $rootDN     = $Config.RootDN
     $domainDN   = "DC=" + ($domain -replace '\.', ',DC=')
-    $dsDn       = "CN=Directory Service,CN=Windows NT,CN=Services,CN=Configuration,$domainDN"
     $enabled    = $Config.Functions
     $results    = [System.Collections.Generic.List[object]]::new()
     $add        = { param($r) $results.Add($r) }
@@ -153,15 +164,14 @@ function Get-HardeningReport {
 
     # Read once, used by AD-01 and AD-02 (a failure surfaces as an Error result in each check)
     $ds = $null
-    try { $ds = Get-ADObject -Identity $dsDn -Properties 'msDS-Other-Settings', dSHeuristics -ErrorAction Stop } catch { }
+    try { $ds = Get-ADObject -Identity (Get-DirectoryServiceDn -TargetDomain $domain) -Properties 'msDS-Other-Settings', dSHeuristics -ErrorAction Stop } catch { }
 
     # ---- Active Directory structure ---------------------------------------------------------
     foreach ($tier in $Config.TierNames) {
         & $add (Invoke-HardeningCheck -Id "STRUCT-$tier" -Category 'AD structure' -Control "Tier OU _$tier exists" `
             -FunctionKey 'InitializeADStructure' -EnabledFunctions $enabled `
             -Remediation "Enable 'InitializeADStructure'" -Test {
-                $ou = Get-ADOrganizationalUnit -Identity "OU=_$tier,$rootDN" -ErrorAction SilentlyContinue
-                New-CheckOutcome ([bool]$ou) "OU=_$tier,$rootDN"
+                New-CheckOutcome (Test-OUExists "OU=_$tier,$rootDN") "OU=_$tier,$rootDN"
             })
     }
 
@@ -213,14 +223,15 @@ function Get-HardeningReport {
 
     & $add (Invoke-HardeningCheck -Id 'AD-07' -Category 'Domain hardening' -Control "'Pre-Windows 2000 Compatible Access' is empty" `
         -FunctionKey 'LockPreWindows2000Group' -EnabledFunctions $enabled -Remediation "Enable 'LockPreWindows2000Group'" -Test {
-            $m = @(Get-ADGroupMember -Identity 'S-1-5-32-554' -ErrorAction Stop)
-            New-CheckOutcome ($m.Count -eq 0) "$($m.Count) member(s)$(if ($m.Count) { ': ' + (($m | ForEach-Object { $_.SamAccountName }) -join ', ') })"
+            # 'member' DNs: Get-ADGroupMember fails on foreign security principals
+            $m = @((Get-ADGroup -Identity 'S-1-5-32-554' -Properties member -ErrorAction Stop).member | Where-Object { $_ })
+            New-CheckOutcome ($m.Count -eq 0) "$($m.Count) member(s)$(if ($m.Count) { ': ' + (($m | ForEach-Object { ($_ -split ',')[0] -replace '^CN=', '' }) -join ', ') })"
         })
 
     & $add (Invoke-HardeningCheck -Id 'AD-08' -Category 'Tier 0 protection' -Control 'Tier 0 admin accounts are sensitive (cannot be delegated)' `
         -FunctionKey 'SetTier0AccountSensitive' -EnabledFunctions $enabled -Remediation "Enable 'SetTier0AccountSensitive'" -Test {
             $ou = "OU=Admins,OU=_Tier0,$rootDN"
-            if (-not (Get-ADOrganizationalUnit -Identity $ou -ErrorAction SilentlyContinue)) {
+            if (-not (Test-OUExists $ou)) {
                 return @{ Status = 'NotApplicable'; Details = "OU not found: $ou" }
             }
             $users = @(Get-ADUser -SearchBase $ou -Filter * -Properties AccountNotDelegated)
@@ -242,7 +253,7 @@ function Get-HardeningReport {
         & $add (Invoke-HardeningCheck -Id "DELEG-$tier" -Category 'Tier 0 protection' -Control "Tier OU _$tier delegated to $self" `
             -FunctionKey 'SetTierOUDelegation' -EnabledFunctions $enabled -Remediation "Enable 'SetTierOUDelegation'" -Test {
                 $ouDn = "OU=_$tier,$rootDN"
-                if (-not (Get-ADOrganizationalUnit -Identity $ouDn -ErrorAction SilentlyContinue)) {
+                if (-not (Test-OUExists $ouDn)) {
                     return @{ Status = 'NotApplicable'; Details = "OU not found: $ouDn" }
                 }
                 $acl = Get-Acl -Path "AD:$ouDn"
@@ -280,6 +291,22 @@ function Get-HardeningReport {
             -Details 'PSO_config.json not found')
     }
 
+    # ---- Tier 0 accounts in Protected Users -------------------------------------------------
+    & $add (Invoke-HardeningCheck -Id 'AD-10' -Category 'Tier 0 protection' -Control "Domain Admins are in 'Protected Users' (rescue account excepted)" `
+        -FunctionKey 'AddTier0ToProtectedUsers' -EnabledFunctions $enabled -Remediation "Enable 'AddTier0ToProtectedUsers'" -Test {
+            $sid = "$((Get-ADDomain -Identity $domain).DomainSID)"
+            $protected = @(Get-ADGroupMember -Identity "$sid-525" -Recursive -ErrorAction Stop | ForEach-Object { $_.distinguishedName })
+            $breakGlass = @($Config.BreakGlassAccounts)
+            $missing = @(Get-ADGroupMember -Identity "$sid-512" -Recursive -ErrorAction Stop | Where-Object {
+                $_.objectClass -eq 'user' -and "$($_.SID)" -notlike '*-500' -and $_.SamAccountName -notin $breakGlass -and $_.distinguishedName -notin $protected
+            })
+            New-CheckOutcome ($missing.Count -eq 0) $(if ($missing.Count) { "not protected: $(($missing | ForEach-Object { $_.SamAccountName }) -join ', ')" } else { 'all covered' })
+        })
+
+    # ---- Risky accounts and AD CS (read-only audits) ---------------------------------------
+    foreach ($r in @(Get-AccountRiskResults -Config $Config)) { & $add $r }
+    foreach ($r in @(Get-AdcsAuditResults -TargetDomain $domain)) { & $add $r }
+
     # ---- GPO import and linking -------------------------------------------------------------
     if (Test-Path $GpoConfigPath) {
         $gpoConfig  = Get-Content -Path $GpoConfigPath -Raw | ConvertFrom-Json
@@ -296,16 +323,19 @@ function Get-HardeningReport {
             & $add (New-HardeningResult -Id 'GPO-LIST' -Category 'GPO' -Control 'List the GPOs of the domain' -Status Error -Details $_.Exception.Message)
         }
 
+        $dcOU = $null
+        try { $dcOU = (Get-ADDomain -Identity $domain -ErrorAction Stop).DomainControllersContainer }
+        catch {
+            & $add (New-HardeningResult -Id 'GPO-DC-OU' -Category 'GPO' -Control 'Find the Domain Controllers OU' -Status Error -Details $_.Exception.Message)
+        }
+
         # name -> list of OU DNs where it must be linked
         $expectedLinks = @{}
-        foreach ($tier in $Config.TierNames) {
-            $mapping = $gpoConfig.TierMappings.$tier
-            if (-not $mapping) { continue }
-            foreach ($t in @(Resolve-TierSubOUMapping -TierMapping $mapping -TierName $tier -RootDN $rootDN)) {
-                foreach ($g in $t.GPOs) {
-                    if (-not $expectedLinks.ContainsKey($g)) { $expectedLinks[$g] = [System.Collections.Generic.List[string]]::new() }
-                    $expectedLinks[$g].Add($t.OU)
-                }
+        foreach ($t in @(Get-GpoLinkPlan -GpoConfig $gpoConfig -TierNames $Config.TierNames -RootDN $rootDN `
+                                         -DomainControllersDN $dcOU -FunctionalLevels $FunctionalLevels)) {
+            foreach ($g in $t.GPOs) {
+                if (-not $expectedLinks.ContainsKey($g)) { $expectedLinks[$g] = [System.Collections.Generic.List[string]]::new() }
+                $expectedLinks[$g].Add($t.OU)
             }
         }
 
@@ -327,7 +357,7 @@ function Get-HardeningReport {
                     foreach ($ou in $targets) {
                         if (-not $linkCache.ContainsKey($ou)) {
                             $linkCache[$ou] = $null
-                            if (Get-ADOrganizationalUnit -Identity $ou -ErrorAction SilentlyContinue) {
+                            if (Test-OUExists $ou) {
                                 $linkCache[$ou] = @((Get-GPInheritance -Target $ou -Domain $domain -ErrorAction SilentlyContinue).GpoLinks)
                             }
                         }
